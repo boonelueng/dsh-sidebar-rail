@@ -10,7 +10,7 @@
 // 这两项都属于**本地调试**能力，且第一条会把带令牌的地址落盘，
 // 所以默认关闭：它会把访问凭据写到磁盘上，不应该成为每个人的默认行为。
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -18,12 +18,38 @@ export const name = 'dsh-sidebar-rail'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPORT_FILE = join(HERE, 'last-report.json')
+const LAUNCH_FILE = join(HERE, 'launch-url.txt')
 const DEV = process.env.DSH_SIDEBAR_RAIL_DEV === '1'
+
+/**
+ * 落盘一律 0600：这两个文件一个带启动令牌、一个带页面地址，
+ * 都只该给当前用户看，不该是 umask 决定的世界可读。
+ */
+const FILE_MODE = 0o600
+
+/**
+ * 把 href 的 query / fragment 剥掉（纵深防御）。
+ *
+ * 浏览器端已经只发 origin + pathname，但宿主端不能只信对端 ——
+ * 令牌一旦落盘就永久留在 node_modules 里，卸载插件都不一定带走。
+ * 定位问题只需要知道是哪个页面，query 一概不要。
+ */
+function stripUrlQuery(value) {
+  if (typeof value !== 'string' || value.length === 0) return value
+  try {
+    const parsed = new URL(value)
+    return parsed.origin + (parsed.pathname || '/')
+  } catch (_) {
+    const cut = value.search(/[?#]/)
+    return cut === -1 ? value : value.slice(0, cut)
+  }
+}
 
 function writeReport(payload) {
   try {
     mkdirSync(HERE, { recursive: true })
-    writeFileSync(REPORT_FILE, JSON.stringify(payload, null, 2), 'utf8')
+    if (payload !== null && typeof payload === 'object') payload.href = stripUrlQuery(payload.href)
+    writeFileSync(REPORT_FILE, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: FILE_MODE })
     return true
   } catch (_) {
     return false
@@ -38,12 +64,21 @@ function readReport() {
   }
 }
 
+/** 卸载时把带凭据的落盘文件带走，别让 DEV 用过一次就永久留下 */
+function removeDevArtifacts() {
+  for (const file of [LAUNCH_FILE, REPORT_FILE]) {
+    try {
+      rmSync(file, { force: true })
+    } catch (_) {}
+  }
+}
+
 export function apply(ctx) {
   if (!DEV) return
   if (!ctx || typeof ctx.inject !== 'function') return
 
   // 把带启动令牌的页面地址写到本目录，供本地无头浏览器直接打开做端到端验证。
-  // 只落本地文件，不通过 HTTP 暴露，避免令牌外泄。
+  // 只落本地文件，不通过 HTTP 暴露，避免令牌外泄；文件仅本人可读，并在插件卸载时删除。
   ctx.inject(['connection'], (connCtx) => {
     try {
       const conn = connCtx.connection
@@ -52,8 +87,9 @@ export function apply(ctx) {
       const url = conn.authenticatedUrl(base)
       try {
         mkdirSync(HERE, { recursive: true })
-        writeFileSync(join(HERE, 'launch-url.txt'), url, 'utf8')
+        writeFileSync(LAUNCH_FILE, url, { encoding: 'utf8', mode: FILE_MODE })
       } catch (_) {}
+      if (typeof connCtx.effect === 'function') connCtx.effect(() => removeDevArtifacts)
     } catch (_) {}
   })
 

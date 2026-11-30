@@ -36,6 +36,8 @@ window.__ModuleLoader__.load({
     /** 轨道（功能区）宽度：收起为窄条，展开为带文字标签的宽条 */
     const RAIL_W = 40;
     const RAIL_W_EXPANDED = 180;
+    /** 条目数量上限：导入上千条会直接把轨道渲染卡死，超出部分丢弃 */
+    const MAX_ENTRIES = 60;
 
     const SEL_WORKSPACES = '[data-slot="sidebar.workspaces"]';
     const SEL_PANELLIST = '[data-slot="sidebar.panellist"]';
@@ -73,7 +75,7 @@ window.__ModuleLoader__.load({
     /** 诊断对象，挂在 window.__DSH_RAIL__ 供控制台核对 */
     const diag = {
       loaded: true,
-      version: "1.0.16",
+      version: "1.0.17",
       tagged: false,
       disabled: null,
       anchors: { root: false, nav: false, region: false, logo: false, foot: false, newButton: false },
@@ -272,6 +274,7 @@ window.__ModuleLoader__.load({
       STORAGE_FLOAT: STORAGE_FLOAT,
       ACTION_TYPES: ACTION_TYPES,
       DEFAULT_ENTRIES: DEFAULT_ENTRIES,
+      MAX_ENTRIES: MAX_ENTRIES,
       RAIL_W: RAIL_W,
       RAIL_W_EXPANDED: RAIL_W_EXPANDED,
       el: el,
@@ -395,6 +398,24 @@ window.__ModuleLoader__.load({
       }, 4000);
     }
 
+    /**
+     * 上报用的页面地址：只留 origin + pathname。
+     *
+     * DSH Web 的访问凭据就在 URL 的 query 里，而这份诊断会落到磁盘上的
+     * last-report.json。带上 query 等于把令牌明文存两份且永不过期。
+     * 定位问题只需要知道「是哪个页面」，query 与 fragment 一概剥掉。
+     */
+    function reportHref() {
+      try {
+        const loc = window.location;
+        if (!loc) return "";
+        const path = String(loc.pathname || "");
+        return String(loc.origin || "") + (path.length > 0 ? path : "/");
+      } catch (err) {
+        return "";
+      }
+    }
+
     function sendReport() {
       reportPending = false;
       if (reportUnavailable) return;
@@ -405,7 +426,7 @@ window.__ModuleLoader__.load({
         if (key === reportSentKey) return;
         body = JSON.stringify({
           version: diag.version,
-          href: String(window.location && window.location.href),
+          href: reportHref(),
           tagged: diag.tagged,
           disabled: diag.disabled,
           anchors: diag.anchors,
@@ -509,9 +530,60 @@ window.__ModuleLoader__.load({
       const action = { type: type };
       if (type === "prompt" || type === "session") action.text = typeof a.text === "string" ? a.text : "";
       if (type === "panel") action.id = typeof a.id === "string" ? a.id : "";
-      if (type === "url") action.url = typeof a.url === "string" ? a.url : "";
+      if (type === "url") action.url = safeUrl(a.url);
       return { id: id, icon: icon, label: rawLabel || icon, action: action };
     }
+
+    /**
+     * url 动作的协议白名单。
+     *
+     * 条目可以从别人的 JSON 导入（导出/导入是明确的跨人信任边界），
+     * 而这条 url 最终会走 window.open。若原样保留 `javascript:` 或
+     * `data:text/html,...`，导入一份文件就等于给对方一个一键执行脚本的按钮。
+     * 这里只放行真正用来「打开页面」的三种协议，其余一律置空。
+     */
+    const SAFE_URL_PROTOCOLS = ["http:", "https:", "mailto:"];
+
+    function safeUrl(value) {
+      if (typeof value !== "string") return "";
+      const text = value.trim();
+      if (text.length === 0) return "";
+      let parsed = null;
+      try {
+        parsed = new URL(text, window.location && window.location.href ? window.location.href : undefined);
+      } catch (err) {
+        return "";
+      }
+      if (parsed === null) return "";
+      return SAFE_URL_PROTOCOLS.includes(parsed.protocol) ? text : "";
+    }
+
+    /**
+     * 条目 id 去重。
+     *
+     * 外部 JSON 可以带任意 id，两条同 id 的条目会让轨道上出现两个
+     * data-dsr-entry-id 相同的按钮；拖拽落位时按 id 建 Map 就会
+     * 「同一个对象 push 两次、另一条永久消失」，而长度检查恰好还能通过 ——
+     * 保存后条目数不变、内容被悄悄替换，用户完全看不出来。
+     * 所以入库前统一去重：后出现的冲突项换一个新 id。
+     */
+    function dedupeEntries(list) {
+      const seen = new Set();
+      return list.map(function (entry) {
+        if (!seen.has(entry.id)) {
+          seen.add(entry.id);
+          return entry;
+        }
+        let next = "";
+        do {
+          next = "e-" + Math.random().toString(36).slice(2, 9);
+        } while (seen.has(next));
+        seen.add(next);
+        return { id: next, icon: entry.icon, label: entry.label, action: entry.action };
+      });
+    }
+
+    /** 条目数量上限：导入上千条会直接把轨道渲染卡死，超出部分丢弃 */
 
     function clone(list) {
       return list.map(function (e) {
@@ -523,21 +595,21 @@ window.__ModuleLoader__.load({
       try {
         const raw = window.localStorage.getItem(STORAGE_CUSTOM);
         if (raw === null) {
-          entries = DEFAULT_ENTRIES.map(sanitizeEntry).filter(Boolean);
+          entries = dedupeEntries(DEFAULT_ENTRIES.map(sanitizeEntry).filter(Boolean));
         } else {
           const parsed = JSON.parse(raw);
           const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed && parsed.entries) ? parsed.entries : [];
-          entries = list.map(sanitizeEntry).filter(Boolean);
+          entries = dedupeEntries(list.slice(0, MAX_ENTRIES).map(sanitizeEntry).filter(Boolean));
         }
       } catch (err) {
         diag.errors.push("load: " + String(err));
-        entries = DEFAULT_ENTRIES.map(sanitizeEntry).filter(Boolean);
+        entries = dedupeEntries(DEFAULT_ENTRIES.map(sanitizeEntry).filter(Boolean));
       }
       diag.entries = entries.length;
     }
 
     function saveEntries(next) {
-      entries = next.map(sanitizeEntry).filter(Boolean);
+      entries = dedupeEntries(next.slice(0, MAX_ENTRIES).map(sanitizeEntry).filter(Boolean));
       diag.entries = entries.length;
       try {
         window.localStorage.setItem(STORAGE_CUSTOM, JSON.stringify(entries));
@@ -637,8 +709,10 @@ window.__ModuleLoader__.load({
           return;
         }
         if (a.type === "url") {
-          if (!a.url) return;
-          window.open(a.url, "_blank", "noopener,noreferrer");
+          // 第二道闸：存储里的旧数据可能是白名单上线前写进去的
+          const target = safeUrl(a.url);
+          if (!target) return;
+          window.open(target, "_blank", "noopener,noreferrer");
           return;
         }
         if (a.type === "prompt") {

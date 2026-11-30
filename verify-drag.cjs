@@ -677,6 +677,80 @@ async function tick(ms) {
     check("拖拽后的 click 被抑制（未触发 runEntry）", entryClicks === 0, { entryClicks });
   }
 
+  // ------------------------------------------- pointercancel 不得提交排序
+  // 语义区别：pointerup = 用户确认落位；pointercancel = 手势作废（触控滚动接管等）。
+  // 手机上想上下滚动轨道，手指一滑就会派发 pointercancel，此时把预览顺序写进
+  // localStorage 就是「用户只想滚动，结果图标顺序被改了」。
+  {
+    const beforeCancel = localStorage.getItem("dsh-sidebar-rail.navOrder.v1");
+    const navList = Array.from(nav.querySelectorAll(":scope > button")).filter((b) => b.getAttribute("aria-haspopup") !== "menu");
+    if (navList.length >= 2) {
+      const c0 = navList[0].getBoundingClientRect();
+      const cx = Math.round(c0.left + c0.width / 2);
+      const cy = Math.round(c0.top + c0.height / 2);
+      navList[0].dispatch("pointerdown", new sandbox.PointerEvent("pointerdown", { button: 0, clientX: cx, clientY: cy, target: navList[0] }));
+      for (let i = 1; i <= 4; i += 1) {
+        WINDOW.dispatchEvent(new sandbox.PointerEvent("pointermove", { button: 0, buttons: 1, clientX: cx, clientY: cy + i * 30 }));
+      }
+      WINDOW.dispatchEvent(new sandbox.PointerEvent("pointercancel", { button: 0, buttons: 0, clientX: cx, clientY: cy + 120 }));
+      await tick(60);
+      const afterCancel = localStorage.getItem("dsh-sidebar-rail.navOrder.v1");
+      check("pointercancel 不把预览顺序写进 localStorage", afterCancel === beforeCancel, { beforeCancel, afterCancel });
+      check("pointercancel 后 ghost 已移除", body.querySelector(".dsr-ghost") === null);
+    }
+  }
+
+  // --------------------------------------- 点击抑制只作用于被拖容器内部
+  // 抑制监听挂在 window 捕获阶段，若无条件吞 400ms 内的下一次点击，
+  // 「新会话」按钮和发送键都会被吃掉。范围外的点击必须原样放行。
+  {
+    const navList2 = Array.from(nav.querySelectorAll(":scope > button")).filter((b) => b.getAttribute("aria-haspopup") !== "menu");
+    if (navList2.length >= 2) {
+      const d0 = navList2[0].getBoundingClientRect();
+      const dx = Math.round(d0.left + d0.width / 2);
+      const dy = Math.round(d0.top + d0.height / 2);
+      navList2[0].dispatch("pointerdown", new sandbox.PointerEvent("pointerdown", { button: 0, clientX: dx, clientY: dy, target: navList2[0] }));
+      for (let i = 1; i <= 4; i += 1) {
+        WINDOW.dispatchEvent(new sandbox.PointerEvent("pointermove", { button: 0, buttons: 1, clientX: dx, clientY: dy + i * 25 }));
+      }
+      WINDOW.dispatchEvent(new sandbox.PointerEvent("pointerup", { button: 0, buttons: 0, clientX: dx, clientY: dy + 100 }));
+      await tick(20);
+
+      // ① 容器外的点击：必须原样放行（不被 preventDefault）
+      let outsidePrevented = false;
+      const outside = new Stub("button");
+      WINDOW.dispatchEvent({
+        type: "click",
+        target: outside,
+        preventDefault() {
+          outsidePrevented = true;
+        },
+        stopPropagation() {},
+      });
+      check("拖拽后容器外的点击不被吞掉", outsidePrevented === false, { outsidePrevented });
+
+      // ② 容器内的那一次：仍然要被吃掉，否则拖完会顺手触发 runEntry
+      let insidePrevented = false;
+      const inside = new Stub("button");
+      nav.appendChild(inside);
+      navList2[0].dispatch("pointerdown", new sandbox.PointerEvent("pointerdown", { button: 0, clientX: dx, clientY: dy, target: navList2[0] }));
+      for (let i = 1; i <= 4; i += 1) {
+        WINDOW.dispatchEvent(new sandbox.PointerEvent("pointermove", { button: 0, buttons: 1, clientX: dx, clientY: dy + i * 25 }));
+      }
+      WINDOW.dispatchEvent(new sandbox.PointerEvent("pointerup", { button: 0, buttons: 0, clientX: dx, clientY: dy + 100 }));
+      await tick(20);
+      WINDOW.dispatchEvent({
+        type: "click",
+        target: inside,
+        preventDefault() {
+          insidePrevented = true;
+        },
+        stopPropagation() {},
+      });
+      check("拖拽后容器内的那一次点击仍被抑制", insidePrevented === true, { insidePrevented });
+    }
+  }
+
   check("diag.errors 无新增", diag.errors.length === 0, diag.errors);
 
   const failed = results.filter((r) => !r.ok);

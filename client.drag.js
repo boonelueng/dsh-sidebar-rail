@@ -215,23 +215,66 @@ window.__ModuleLoader__.load({
             }
           }
           for (const leftover of byId.values()) next.push(leftover);
-          if (next.length === entries.length) api.saveEntries(next);
+          // 光比长度不够：若 keys 里有重复 id，长度能对上但内容已被悄悄替换。
+          // 必须确认 id 集合与原来完全一致，否则这次排序直接丢弃。
+          const before = entries
+            .map(function (e) {
+              return e.id;
+            })
+            .sort();
+          const after = next
+            .map(function (e) {
+              return e.id;
+            })
+            .sort();
+          const sameSet =
+            before.length === after.length &&
+            before.every(function (id, i) {
+              return id === after[i];
+            });
+          if (sameSet) api.saveEntries(next);
         }
       }
       // 清掉拖拽期间的临时 order 之外的痕迹，并重新校准顺序
       if (state.kind === "nav" && navEl !== null) applyNavOrder(navEl);
     }
 
-    function suppressNextClick() {
-      const stop = function (event) {
+    /**
+     * 吃掉拖拽手势自己顺带产生的那一次 click。
+     *
+     * 监听必须挂在 window 捕获阶段才拦得住，但**不能无条件吞**：
+     * 若这次拖动没有产生 click（拖到空白处松手、浏览器不派发 click），
+     * 接下来 400ms 内用户在任意位置的第一次点击都会被 preventDefault 掉 ——
+     * 包括「新会话」按钮和发送键。所以只拦落在被拖容器内的那一次，
+     * 一旦遇到范围外的点击就立刻解绑，绝不影响别处。
+     */
+    function suppressNextClick(scope) {
+      let timer = 0;
+      function cleanup() {
+        window.removeEventListener("click", stop, true);
+        if (timer !== 0) {
+          window.clearTimeout(timer);
+          timer = 0;
+        }
+      }
+      function stop(event) {
+        const target = event.target;
+        let inside = false;
+        if (scope !== null && scope !== undefined && target !== null && target !== undefined) {
+          try {
+            inside = scope.contains(target) === true;
+          } catch (err) {
+            inside = false;
+          }
+        }
+        // 范围外的点击立刻放手：不清除的话它会白吃用户下一次操作
+        cleanup();
+        if (!inside) return;
         event.stopPropagation();
         event.preventDefault();
-        window.removeEventListener("click", stop, true);
-      };
+      }
       window.addEventListener("click", stop, true);
-      window.setTimeout(function () {
-        window.removeEventListener("click", stop, true);
-      }, 400);
+      timer = window.setTimeout(cleanup, 400);
     }
 
     function onDragPointerMove(event) {
@@ -249,16 +292,28 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function onDragPointerUp() {
+    /**
+     * 松手 / 手势作废的统一出口。
+     *
+     * pointercancel 的语义是「这个手势已经作废了」（触控滚动接管、系统手势、
+     * 指针设备断开），不是用户确认落位。两者必须分开：
+     *   - pointerup   → commit，把预览顺序写进 localStorage
+     *   - pointercancel → 只清现场，顺序保持原样
+     * 否则手机上想上下滚动轨道，手指一滑就会把图标顺序改掉且已落盘。
+     */
+    function onDragPointerUp(event) {
       window.removeEventListener("pointermove", onDragPointerMove, true);
       window.removeEventListener("pointerup", onDragPointerUp, true);
       window.removeEventListener("pointercancel", onDragPointerUp, true);
       const state = activeDrag;
+      const cancelled = event !== undefined && event !== null && event.type === "pointercancel";
       pendingDrag = null;
       activeDrag = null;
       if (state !== null) {
-        endDrag(state, true);
-        suppressNextClick();
+        endDrag(state, !cancelled);
+        // 取消的手势本来就不该产生 click，别再挂吞点击的监听；
+        // 正常松手也只吞落在被拖容器内的那一次
+        if (!cancelled) suppressNextClick(state.container);
       }
     }
 

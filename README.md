@@ -223,10 +223,11 @@ dsh plugin --profile web add github:boonelueng/dsh-sidebar-rail
 | `probes/window-probe.cjs` | 侧栏「从左侧栏取消固定」已隐藏、更多菜单仍保留；设置窗口普通无模糊材质、官方关闭按钮、任意非交互区域拖动、越界夹紧、标题栏双击不再最大化、关闭清理、真实鼠标拖动性能与帧间隔回归 |
 | `probes/features-probe.cjs` | 单一功能开关（拖动）渲染、持久化、刷新恢复、开关即时生效、无红绿灯与原生关闭按钮、诊断无异常 |
 | `verify-compat.cjs` | 跨版本契约：把插件依赖的 18 条 DSH 契约（槽位锚点 / 折叠属性 / 设置面板属性 / grid-area / flex 兜底 / chunk 加载 / `__DSH_BOOT__.release`）逐条拿到多个 DSH 版本的真实产物上核对 |
+| `verify-audit.cjs` | 代码审计契约 25 条：`url` 协议白名单、条目 id 去重与数量上限、上报地址不含令牌、`pointercancel` 不提交排序、点击抑制只作用于被拖容器、`data-modal-autofocus` 归还、`will-change` 残留清理、设置页草稿不被重渲染清空 |
 
 `drag-probe.cjs`、`float-probe.cjs`、`window-probe.cjs` 与 `features-probe.cjs` 自带静态回归台（`probes/drag-harness.html` 复刻 DSH 侧边栏与设置弹窗的 DOM 骨架 + 加载真实 `client.js`；`probes/features-harness.html` 在此基础上加了 `react` 桩与 `slots.inject` 留档，好让设置页那一节真能被挂起来），**不需要 DSH 进程**，直接 `node probes/float-probe.cjs` 即可，会自己起一个 headless Chrome。
 
-另有 `verify-drag.cjs`：在 Node `vm` 里用带布局模型的 DOM 桩加载 `client.js`，跑 24 项断言，纯逻辑层秒级回归，无需浏览器。
+另有 `verify-drag.cjs`：在 Node `vm` 里用带布局模型的 DOM 桩加载 `client.js`，跑 28 项断言，纯逻辑层秒级回归，无需浏览器。
 
 `verify-modules.cjs` 专门验证**模块隔离**：在同一个 DOM 桩里逐个制造七种故障（chunk 404、factory 抛错、导出缺 `install`、`install` 抛错、四个模块同时挂掉、装好后运行期抛错、window chunk 拿不到），断言并列布局仍成立、其余模块仍在位、`diag.errors` 里有可定位的一条。这是「某个模块坏了不影响整体」这条承诺的可执行证明，改模块边界后应当先跑它：
 
@@ -360,6 +361,18 @@ JSON.stringify(window.__DSH_RAIL__.compat)
 - 悬浮态是**浮层**，不参与 DSH 布局：它会盖在页面内容上面。默认落在视口右侧空白处，若你想让它出现在别处，拖过去即可。
 - 悬浮会顺带把展开态打开（停靠时关回去）。如果你更想保持 40px 纯图标条漂浮，进去后手动点一下 `«` 收起即可，位置不会丢。
 - 依赖 `[data-slot="sidebar.workspaces"]` 等锚点；DSH 若大改侧边栏结构，`__DSH_RAIL__.anchors` 会指出哪一项失效，此时插件自动退回原生布局而不会破坏界面。
+
+## 数据与输入边界
+
+自定义条目可以从别人的 JSON 导入，所以「导入的 JSON」被当作**不可信输入**处理：
+
+- `url` 类动作只放行 `http:` / `https:` / `mailto:`，其余协议（含 `javascript:`、`data:`、`file:`）在读取与执行两处各拦一次，旧数据也拦得住。
+- 条目 id 入库前去重，冲突项换新 id；数量上限 60 条。避免重复 id 让拖拽落位时「复制一条、丢一条」，也避免一次导入几千条把轨道渲染卡死。
+- 拖拽落位除了比长度，还要求 id 集合与原来完全一致，否则这次排序直接丢弃。
+- `pointercancel`（触控滚动接管、系统手势、设备断开）按**取消**处理，不写盘；只有 `pointerup` 才提交顺序。
+- 拖拽后抑制点击的监听只吞落在被拖容器内的那一次，容器外的点击立刻放行，不会影响「新会话」或发送键。
+
+开发脚手架（`DSH_SIDEBAR_RAIL_DEV=1`）会往插件目录写两个文件：`launch-url.txt`（带启动令牌）与 `last-report.json`（诊断快照）。两者都以 `0600` 落盘、卸载时删除；上报的页面地址只保留 `origin + pathname`，query 与 fragment 在浏览器端和宿主端各剥一次，令牌不会进磁盘。
 
 ## 关于 AI 参与
 

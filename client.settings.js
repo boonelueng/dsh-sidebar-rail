@@ -143,6 +143,15 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------- settings section (inline)
     /** DSH 设置页里的宿主节点（由 SettingsSection 的 ref 回调挂上） */
     let settingsHost = null;
+    /**
+     * 上一次「为它初始化过草稿」的节点。
+     *
+     * 必须和 settingsHost 分开记：React 在 ref 身份变化时会先 ref(null) 再 ref(node)，
+     * 若在 ref(null) 里就把 settingsHost 清空，紧接着那次 ref(node) 又会被当成
+     * 「新节点」而重置草稿 —— 兜了一圈还是把用户正在编辑的内容吃掉。
+     * 只有真的换了另一个节点才重置。
+     */
+    let settingsHostSeen = null;
 
     function resetDraft() {
       editDraft = clone(api.getEntries());
@@ -241,21 +250,39 @@ window.__ModuleLoader__.load({
       return box;
     }
 
+    /**
+     * 宿主节点的 ref 回调 —— 必须是**身份稳定**的函数。
+     *
+     * React 在 ref 身份变化时的语义是「先用 null 调旧 ref，再用节点调新 ref」。
+     * 内联箭头每次渲染都是新身份，于是设置页任何一次重渲染（切 tab、改任意设置项、
+     * 换主题、宿主 state 变化）都会走一遍 null → node，把用户正在编辑的草稿
+     * 静默重置成已保存的内容，界面上还看不出异常。
+     *
+     * 提到模块作用域后身份恒定，只有节点真的换了（旧的卸载、新的挂上）才重置草稿。
+     */
+    function settingsHostRef(node) {
+      if (node === null || node === undefined) {
+        // 只摘引用，不动 settingsHostSeen：同一次重渲染紧接着还会 ref(同一个节点)
+        settingsHost = null;
+        return;
+      }
+      if (node === settingsHostSeen) {
+        settingsHost = node;
+        return;
+      }
+      settingsHostSeen = node;
+      settingsHost = node;
+      resetDraft();
+      renderSettingsPanel();
+    }
+
     // 交给 DSH 设置页渲染的一节；内容用原生 DOM 挂到 ref 节点里，避免依赖 react-dom 版本差异
     function SettingsSection() {
       const R = getReact();
       if (R === null) return null;
       return R.createElement("div", {
         className: "dsr-settings-host",
-        ref: function (node) {
-          if (node === null || node === undefined) {
-            settingsHost = null;
-            return;
-          }
-          settingsHost = node;
-          resetDraft();
-          renderSettingsPanel();
-        },
+        ref: settingsHostRef,
       });
     }
 
@@ -372,6 +399,14 @@ window.__ModuleLoader__.load({
         const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed && parsed.entries) ? parsed.entries : null;
         if (list === null) {
           editNote = "格式不对：需要数组或 { entries: [...] }";
+          renderEditor();
+          return;
+        }
+        if (list.length > api.MAX_ENTRIES) {
+          editDraft = list.slice(0, api.MAX_ENTRIES).map(sanitizeEntry).filter(Boolean);
+          editShowImport = false;
+          editImportText = "";
+          editNote = "已导入前 " + editDraft.length + " 条（超出上限 " + api.MAX_ENTRIES + " 条的部分已丢弃），记得点保存";
           renderEditor();
           return;
         }
@@ -637,7 +672,10 @@ window.__ModuleLoader__.load({
       return openEditor();
     };
     exports.clearHost = function () {
+      // 内核在「设置节整体退场」时调用（不是重渲染），此时节点真的没了：
+      // 连 seen 一起清掉，下次挂载才会重新从已保存内容初始化草稿。
       settingsHost = null;
+      settingsHostSeen = null;
     };
     exports.ownsNode = function (node) {
       if (node === null || node === undefined) return false;

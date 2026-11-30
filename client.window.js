@@ -576,6 +576,8 @@ window.__ModuleLoader__.load({
         }
       }
       if (document.body.classList.contains("dsr-win-dragging")) document.body.classList.remove("dsr-win-dragging");
+      // 把偷走的宿主属性还回去，再丢掉引用
+      restoreAutofocusAttr();
       panelEl = null;
       overlayEl = null;
       titleEl = null;
@@ -705,15 +707,31 @@ window.__ModuleLoader__.load({
     /**
      * 官方在「设置」二字上挂了自动聚焦（data-modal-autofocus），按 Esc 会先失焦再关闭。
      * 把焦点挪到面板本身，让 Esc 一次就关。
+     *
+     * 摘掉的属性要记下来、在 cleanupPanel 里还原：那是宿主自己的可聚焦语义锚点。
+     * 若 DSH 只是隐藏面板而不卸载（复用已挂载节点），摘了不还，
+     * 宿主后续的焦点与 Esc 处理就永久失去这个锚点，而且没有任何症状可查。
      */
     function stealAutofocusFocus() {
       if (panelEl === null || titleEl === null) return;
       if (!titleEl.hasAttribute("data-modal-autofocus")) return;
       titleEl.removeAttribute("data-modal-autofocus");
+      // 记在元素上而不是模块变量：面板可能被宿主换掉，标记跟着元素走才不会错还到别人身上
+      titleEl.__dsrAutofocusStolen = true;
       try {
         panelEl.focus({ preventScroll: true });
       } catch (err) {
         // 忽略
+      }
+    }
+
+    /** 把摘掉的 data-modal-autofocus 还回去（面板已不属于我们时也照还） */
+    function restoreAutofocusAttr() {
+      if (titleEl === null) return;
+      if (titleEl.__dsrAutofocusStolen !== true) return;
+      delete titleEl.__dsrAutofocusStolen;
+      if (!titleEl.hasAttribute("data-modal-autofocus")) {
+        titleEl.setAttribute("data-modal-autofocus", "");
       }
     }
 
@@ -888,6 +906,11 @@ window.__ModuleLoader__.load({
         }
         endDragListeners();
         clearDragTransform();
+        // endDragListeners 刻意不清拖动标记（约定由 settleDragging 两帧后清），
+        // 但这条路径不在落位关键帧里，不补这一下面板就会一直挂着
+        // will-change:transform，常驻一个合成层直到面板被关掉。
+        cancelSettle();
+        clearDraggingAttr();
       }
       ensurePanelDrag();
     }
