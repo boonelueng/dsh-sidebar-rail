@@ -48,6 +48,10 @@ DSH 原生侧栏在鼠标悬停面板行时会出现「从左侧栏取消固定�
 
 ## 拖拽排序
 
+![拖拽排序与跨版本 DOM 兼容架构图（1280×958）](docs/sidebar-rail-drag-fix.png)
+
+上图梳理了拖拽排序的完整链路，以及 DSH 0.2.2 `panelEntry` wrapper 导致旧逻辑失效、修复后统一到 nav 直接子的对照实验。可交互版（动态连线 + 事件流）：[docs/sidebar-rail-drag-fix.html](docs/sidebar-rail-drag-fix.html)，源 spec：[docs/sidebar-rail-drag-fix.json](docs/sidebar-rail-drag-fix.json)。
+
 左侧竖轨里的**面板图标**和**自定义条目**都可以用鼠标直接拖动调整顺序：
 
 - 按住任意图标往上/下拖，超过 4px 才开始移动，所以普通点击（切面板、执行条目）不受影响
