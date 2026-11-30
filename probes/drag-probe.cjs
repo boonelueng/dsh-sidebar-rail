@@ -146,14 +146,21 @@ async function main() {
     const navBefore = result.steps.boot.visualNav;
 
     // 取第一个 nav 按钮的中心点（按视觉顺序）
+    // 注意：必须排除零尺寸的按钮 —— 被 CSS 隐藏的「从左侧栏取消固定」仍在 DOM 里，
+    // 它的 rect 全是 0，按 top 排序会排到最前，抓到的坐标是 (0,0)，
+    // 后续 mousePressed 落在页面角落，拖动当然不动。
     const firstBtn = await evalJs(`(() => {
       const btns = Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] > button'))
         .filter(b => !(b.getAttribute("aria-haspopup") === "menu" || b.hasAttribute("aria-expanded")))
-        .sort((a,b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-      const b = btns[0], r = b.getBoundingClientRect();
-      return { label: b.getAttribute("aria-label"), x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2) };
+        .map(b => ({ b: b, r: b.getBoundingClientRect() }))
+        .filter(o => o.r.width > 0 && o.r.height > 0)
+        .sort((a, b) => a.r.top - b.r.top);
+      if (btns.length === 0) return null;
+      const o = btns[0];
+      return { label: o.b.getAttribute("aria-label"), x: Math.round(o.r.x + o.r.width/2), y: Math.round(o.r.y + o.r.height/2) };
     })()`);
     result.steps.grab = firstBtn;
+    if (firstBtn === null) throw new Error("找不到可见的 nav 按钮，无法执行拖拽");
 
     // 真实鼠标：按下 → 小步移动（越过 4px 阈值）→ 继续下移
     await mouse("mousePressed", firstBtn.x, firstBtn.y);
@@ -277,10 +284,14 @@ async function main() {
     const expGrab = await evalJs(`(() => {
       const btns = Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] > button'))
         .filter(b => !(b.getAttribute("aria-haspopup") === "menu" || b.hasAttribute("aria-expanded")))
-        .sort((a,b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-      const b = btns[btns.length - 1], r = b.getBoundingClientRect();
-      return { label: b.getAttribute("aria-label"), x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2) };
+        .map(b => ({ b: b, r: b.getBoundingClientRect() }))
+        .filter(o => o.r.width > 0 && o.r.height > 0)
+        .sort((a, b) => a.r.top - b.r.top);
+      if (btns.length === 0) return null;
+      const o = btns[btns.length - 1];
+      return { label: o.b.getAttribute("aria-label"), x: Math.round(o.r.x + o.r.width/2), y: Math.round(o.r.y + o.r.height/2) };
     })()`);
+    if (expGrab === null) throw new Error("展开态找不到可见的 nav 按钮，无法执行拖拽");
     await mouse("mousePressed", expGrab.x, expGrab.y);
     await sleep(60);
     await mouse("mouseMoved", expGrab.x, expGrab.y - 6);
