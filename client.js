@@ -75,7 +75,7 @@ window.__ModuleLoader__.load({
     /** 诊断对象，挂在 window.__DSH_RAIL__ 供控制台核对 */
     const diag = {
       loaded: true,
-      version: "1.0.17",
+      version: "1.0.18",
       tagged: false,
       disabled: null,
       anchors: { root: false, nav: false, region: false, logo: false, foot: false, newButton: false },
@@ -900,9 +900,10 @@ window.__ModuleLoader__.load({
       /* 按钮自己接管指针：否则触控竖拖会被浏览器当成滚动，拖拽永远起不来 */
       '[data-dsh-rail-part="nav"] button,[data-dsh-rail-part="custom"] .dsr-btn{touch-action:none;cursor:grab;',
       "will-change:transform;-webkit-user-drag:none;user-select:none}",
-      "body.dsr-dragging-active,[data-dsh-rail-part] button.dsr-dragging{cursor:grabbing;user-select:none}",
-      /* 被拖起的原件留在原位当占位，半透明表示「它正在被移动」 */
-      "[data-dsh-rail-part] button.dsr-dragging{opacity:.32}",
+      "body.dsr-dragging-active,[data-dsh-rail-part] .dsr-dragging{cursor:grabbing;user-select:none}",
+      /* 被拖起的原件留在原位当占位，半透明表示「它正在被移动」；
+         不限定 button —— DSH 0.2.2 里 nav 的排序单元是 div.panelEntry wrapper */
+      "[data-dsh-rail-part] .dsr-dragging{opacity:.32}",
       ".dsr-ghost{opacity:.94;border-radius:var(--dsw-radius-sm,8px);",
       "background:var(--dsw-specific-sidebar-fill,#fff);box-shadow:0 4px 14px rgba(0,0,0,.16);",
       "display:flex;align-items:center;justify-content:center;font-size:15px;",

@@ -56,8 +56,9 @@ DSH 原生侧栏在鼠标悬停面板行时会出现「从左侧栏取消固定�
 - 松手后写盘，刷新后保持：
   - 面板图标 → `localStorage` 的 `dsh-sidebar-rail.navOrder.v1`（按 `aria-label` 记，DSH 没把 panel id 暴露到 DOM）
   - 自定义条目 → 直接重排 `dsh-sidebar-rail.custom.v1` 里的条目数组
-- 「更多」菜单按钮固定在最后，不参与排序
+- 「更多」菜单按钮固定在最后，不参与排序；「从左侧栏取消固定」（内核 CSS 已隐藏）也不参与
 - 展开态下拖拽同样可用，浮层会跟着轨道宽度变化并显示文字标签
+- **跨 DOM 结构兼容**：DSH 0.2.2 起面板图标从 `nav > button` 变成 `nav > div.panelEntry > button`（多一层 wrapper）。插件同时认两种结构——排序单元统一取 nav 的直接子（wrapper 或裸 button），再从中找代表按钮读 `aria-label`；「更多」与「取消固定」被钉在末尾。回归台 `drag-harness.html` 复刻了真实 wrapper 结构，`drag-probe.cjs` 能证明旧逻辑在此结构下 `navChanged:false`、修复后为 `true`。
 
 ## 悬浮到任意位置
 

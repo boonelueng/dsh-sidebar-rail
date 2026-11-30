@@ -25,13 +25,65 @@ window.__ModuleLoader__.load({
     const DRAG_THRESHOLD = 4;
 
     function navKeyOf(btn) {
+      if (btn === null || btn === undefined) return "";
       return String(btn.getAttribute("aria-label") || "").trim();
     }
 
     /** 「更多」是菜单按钮，永远排在最后，不参与排序 */
     function isMoreButton(btn) {
+      if (btn === null) return false;
       if (btn.getAttribute("aria-haspopup") === "menu") return true;
       return btn.getAttribute("aria-expanded") !== null;
+    }
+
+    /**
+     * 「从左侧栏取消固定」按钮：真实 DSH 里它是 panelEntry 里的第二个 button，
+     * 已被内核 CSS 隐藏，绝不能被当成排序项或代表按钮。
+     */
+    function isUnpinButton(btn) {
+      if (btn === null) return false;
+      const cls = String(btn.className || "");
+      return cls.indexOf("panelUnpin") >= 0 || btn.getAttribute("aria-label") === "从左侧栏取消固定";
+    }
+
+    /**
+     * 取一个「排序单元」的代表 button（用来读 aria-label / 判 More、unpin）。
+     *
+     * 真实 DSH 0.2.2 的 nav 结构是：
+     *   nav.panelList
+     *     ├─ div.panelEntry > button.panelRow   ← 图标被 div 包了一层
+     *     └─ button[aria-haspopup="menu"]        ← More 才是 nav 的直接子
+     * 早期版本与回归台则是 nav > button（无 wrapper）。两种都要认。
+     */
+    function repButtonOf(unit) {
+      if (unit === null || unit === undefined) return null;
+      if (unit.tagName === "BUTTON") return unit;
+      const btns = typeof unit.querySelectorAll === "function" ? Array.from(unit.querySelectorAll("button")) : [];
+      for (const b of btns) {
+        if (isUnpinButton(b)) continue;
+        return b;
+      }
+      return null;
+    }
+
+    /** 一个排序单元是否只装着「取消固定」（没有可排序的代表按钮） */
+    function isUnpinUnit(unit) {
+      if (unit === null || unit === undefined) return false;
+      if (unit.tagName === "BUTTON") return isUnpinButton(unit);
+      const btns = typeof unit.querySelectorAll === "function" ? Array.from(unit.querySelectorAll("button")) : [];
+      return btns.length > 0 && btns.every(isUnpinButton);
+    }
+
+    /** nav 的排序单元就是它的直接子元素（wrapper div 或裸 button），不是 :scope > button */
+    function navUnitsOf(nav) {
+      return Array.from(nav.children);
+    }
+
+    /** 从被点的 button 往上找到直接挂在容器下的排序单元 */
+    function sortUnitOf(container, btn) {
+      let unit = btn;
+      while (unit !== null && unit.parentElement !== container) unit = unit.parentElement;
+      return unit !== null && unit.parentElement === container ? unit : null;
     }
 
     function loadNavOrder() {
@@ -60,24 +112,31 @@ window.__ModuleLoader__.load({
       if (activeDrag !== null) return;
       const rank = new Map();
       for (let i = 0; i < navOrder.length; i += 1) rank.set(navOrder[i], i);
-      const buttons = Array.from(nav.querySelectorAll(":scope > button"));
+      const units = navUnitsOf(nav);
       let tail = navOrder.length;
-      for (const btn of buttons) {
-        if (isMoreButton(btn)) {
-          btn.style.order = "9999";
+      for (const unit of units) {
+        if (!unit.style) continue;
+        const rep = repButtonOf(unit);
+        if (rep === null) continue;
+        // More 与「取消固定」都不是排序项，钉在末尾，不占用顺序档位
+        if (isMoreButton(rep) || isUnpinUnit(unit)) {
+          unit.style.order = "9999";
           continue;
         }
-        const key = navKeyOf(btn);
+        const key = navKeyOf(rep);
         if (key.length === 0) continue;
         const idx = rank.has(key) ? rank.get(key) : tail++;
-        btn.style.order = String(idx);
+        unit.style.order = String(idx);
       }
     }
 
     function railItemsOf(container) {
       if (container === navEl) {
-        return Array.from(container.querySelectorAll(":scope > button")).filter(function (btn) {
-          return !isMoreButton(btn);
+        return navUnitsOf(container).filter(function (unit) {
+          if (!unit.style) return false;
+          const rep = repButtonOf(unit);
+          if (rep === null || isMoreButton(rep) || isUnpinUnit(unit)) return false;
+          return true;
         });
       }
       return Array.from(container.querySelectorAll(".dsr-btn")).filter(function (btn) {
@@ -152,7 +211,8 @@ window.__ModuleLoader__.load({
       });
       playFlip(animating, before, 170);
       state.previewKeys = next.map(function (n) {
-        return state.kind === "nav" ? navKeyOf(n) : n.getAttribute("data-dsr-entry-id") || "";
+        if (state.kind === "nav") return navKeyOf(repButtonOf(n));
+        return n.getAttribute("data-dsr-entry-id") || "";
       });
     }
 
@@ -337,11 +397,17 @@ window.__ModuleLoader__.load({
     function onRailPointerDown(event) {
       if (event.button !== 0) return;
       const container = event.currentTarget;
-      const item = event.target.closest("button");
-      if (item === null || !container.contains(item)) return;
-      if (item.classList.contains("dsr-toggle")) return;
-      if (item.classList.contains("dsr-float-toggle")) return;
-      if (container === navEl && isMoreButton(item)) return;
+      const btn = event.target.closest("button");
+      if (btn === null || !container.contains(btn)) return;
+      if (btn.classList.contains("dsr-toggle")) return;
+      if (btn.classList.contains("dsr-float-toggle")) return;
+      if (container === navEl && isMoreButton(btn)) return;
+      if (container === navEl && isUnpinButton(btn)) return;
+      // 真实 DSH 0.2.2：nav 直接子是 div.panelEntry，button 在里面。
+      // 拖拽单元必须和 railItemsOf / applyNavOrder 一致，统一到 wrapper 这一层，
+      // 否则 state.item 是 button、items 里全是 div，filter/FLIP/预览全部错位。
+      const item = container === navEl ? sortUnitOf(container, btn) : btn;
+      if (item === null) return;
       pendingDrag = {
         container: container,
         kind: container === navEl ? "nav" : "entry",

@@ -12,10 +12,16 @@
   .logoRow { height: 60px; display: flex; align-items: center; gap: 6px; }
   .newSession { height: 38px; border: 0; border-radius: 8px; background: #eee; margin-bottom: 8px; }
   .panelList { display: flex; flex-direction: column; gap: 2px; flex: none; margin-bottom: 8px; }
+  /* 复刻 DSH 0.2.2 SidebarRoot：nav 的直接子是 div.panelEntry，button.panelRow 在里面。
+     插件早期假设 nav > button，回归台此前也是扁平结构，掩盖了真机失效。 */
+  .panelEntry { display: flex; position: relative; border-radius: 8px; }
+  .panelEntryWide > :first-child { flex: 1; min-width: 0; }
   .panelRow { display: flex; align-items: center; gap: 6px; min-height: 36px; border: 0;
               background: transparent; border-radius: 8px; padding: 7px 12px; text-align: left;
-              font: inherit; color: #111; cursor: pointer; }
+              font: inherit; color: #111; cursor: pointer; width: 100%; }
   .panelRow:hover { background: #ececec; }
+  .hHd-Xa_panelUnpin { position: absolute; top: 2px; right: 0; width: 28px; height: 28px;
+              border: 0; background: transparent; border-radius: 8px; cursor: pointer; }
   .panelGlyph { display: inline-flex; flex: none; }
   .panelTitle { white-space: nowrap; }
   .regionArea { flex: 1; min-height: 0; display: flex; flex-direction: column;
@@ -78,28 +84,23 @@
     </div>
     <button class="newSession" type="button"><span class="newSessionContent">新会话</span></button>
     <nav class="panelList" aria-label="全局面板">
-      <button class="panelRow" type="button" aria-label="插件">
-        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#9672;</span></span>
-        <span class="panelTitle">插件</span>
-      </button>
-      <button class="panelRow" type="button" aria-label="自动化任务">
-        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#9783;</span></span>
-        <span class="panelTitle">自动化任务</span>
-      </button>
-      <!-- 复刻 DSH SidebarRoot 的 panelUnpin CSS-module 按钮：应被 rail 样式隐藏，More 仍保留。 -->
-      <button class="hHd-Xa_panelUnpin" type="button" aria-label="从左侧栏取消固定" data-harness-unpin="1">取消固定</button>
-      <button class="panelRow" type="button" aria-label="技能中心">
-        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#10022;</span></span>
-        <span class="panelTitle">技能中心</span>
-      </button>
-      <button class="panelRow" type="button" aria-label="客服">
-        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#9742;</span></span>
-        <span class="panelTitle">客服</span>
-      </button>
-      <button class="panelRow" type="button" aria-label="MCP连接器">
-        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#9903;</span></span>
-        <span class="panelTitle">MCP连接器</span>
-      </button>
+      <div class="panelEntry"><button class="panelRow" type="button" aria-label="插件">
+        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#9672;</span></span><span class="panelTitle">插件</span>
+      </button></div>
+      <div class="panelEntry"><button class="panelRow" type="button" aria-label="自动化任务">
+        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#9783;</span></span><span class="panelTitle">自动化任务</span>
+      </button></div>
+      <!-- 复刻 DSH SidebarRoot：panelUnpin 是 panelEntry 内的第二个 button，应被 rail 样式隐藏。 -->
+      <div class="panelEntry"><button class="panelRow" type="button" aria-label="技能中心">
+        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#10022;</span></span><span class="panelTitle">技能中心</span>
+      </button><button class="hHd-Xa_panelUnpin" type="button" aria-label="从左侧栏取消固定" data-harness-unpin="1">取消固定</button></div>
+      <div class="panelEntry"><button class="panelRow" type="button" aria-label="客服">
+        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#9742;</span></span><span class="panelTitle">客服</span>
+      </button></div>
+      <div class="panelEntry"><button class="panelRow" type="button" aria-label="MCP连接器">
+        <span class="panelGlyph"><span data-slot="sidebar.panellist">&#9903;</span></span><span class="panelTitle">MCP连接器</span>
+      </button></div>
+      <!-- More 是 nav 的直接子 button，不在 wrapper 里 -->
       <button class="panelRow" type="button" aria-label="更多" aria-haspopup="menu" aria-expanded="false">
         <span class="panelGlyph"><span data-slot="sidebar.panellist">&#8943;</span></span>
         <span class="panelTitle">更多</span>
@@ -187,9 +188,13 @@
     };
     exportsObj.apply(fakeCtx);
     function navButtons() {
-      return Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] > button'))
+      // DSH 0.2.2 结构：nav > div.panelEntry > button.panelRow，More 才是 nav 直接子。
+      // 用后代 button 才能覆盖 wrapper 结构；排除 More 和「取消固定」。
+      return Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] button'))
         .filter(function (b) {
-          return !(b.getAttribute("aria-haspopup") === "menu" || b.hasAttribute("aria-expanded"));
+          if (b.getAttribute("aria-haspopup") === "menu" || b.hasAttribute("aria-expanded")) return false;
+          if (b.getAttribute("aria-label") === "从左侧栏取消固定") return false;
+          return true;
         });
     }
     window.__HARNESS__ = {

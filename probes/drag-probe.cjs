@@ -150,8 +150,9 @@ async function main() {
     // 它的 rect 全是 0，按 top 排序会排到最前，抓到的坐标是 (0,0)，
     // 后续 mousePressed 落在页面角落，拖动当然不动。
     const firstBtn = await evalJs(`(() => {
-      const btns = Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] > button'))
+      const btns = Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] button'))
         .filter(b => !(b.getAttribute("aria-haspopup") === "menu" || b.hasAttribute("aria-expanded")))
+        .filter(b => b.getAttribute("aria-label") !== "从左侧栏取消固定")
         .map(b => ({ b: b, r: b.getBoundingClientRect() }))
         .filter(o => o.r.width > 0 && o.r.height > 0)
         .sort((a, b) => a.r.top - b.r.top);
@@ -175,7 +176,9 @@ async function main() {
     // 拖拽中：ghost、body class、是否出现运行中的 FLIP 动画、预览顺序有没有被 sync 打回
     result.steps.midDrag = await evalJs(`(() => {
       const nav = document.querySelector('[data-dsh-rail-part="nav"]');
-      const btns = Array.from(nav.querySelectorAll(':scope > button'));
+      // 用后代 button 覆盖 wrapper 结构（nav > div.panelEntry > button）
+      const btns = Array.from(nav.querySelectorAll('button'))
+        .filter(b => b.getAttribute("aria-label") !== "从左侧栏取消固定");
       const anims = [];
       btns.forEach(b => b.getAnimations().forEach(a => anims.push({
         label: b.getAttribute("aria-label"),
@@ -207,7 +210,9 @@ async function main() {
       draggingCount: document.querySelectorAll('.dsr-dragging').length,
       visualNav: window.__HARNESS__.visualNavOrder(),
       stored: localStorage.getItem('dsh-sidebar-rail.navOrder.v1'),
-      orders: Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] > button')).map(b => ({ label: b.getAttribute("aria-label"), order: b.style.order })),
+      orders: Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] button'))
+        .filter(b => b.getAttribute("aria-label") !== "从左侧栏取消固定")
+        .map(b => ({ label: b.getAttribute("aria-label"), order: b.style.order })),
     }))()`);
     await shot("shot-dragv-after.png");
     result.navBefore = navBefore;
@@ -282,8 +287,9 @@ async function main() {
       };
     })()`);
     const expGrab = await evalJs(`(() => {
-      const btns = Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] > button'))
+      const btns = Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] button'))
         .filter(b => !(b.getAttribute("aria-haspopup") === "menu" || b.hasAttribute("aria-expanded")))
+        .filter(b => b.getAttribute("aria-label") !== "从左侧栏取消固定")
         .map(b => ({ b: b, r: b.getBoundingClientRect() }))
         .filter(o => o.r.width > 0 && o.r.height > 0)
         .sort((a, b) => a.r.top - b.r.top);
