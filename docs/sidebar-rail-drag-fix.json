@@ -1,0 +1,114 @@
+{
+  "lang": "zh-CN",
+  "width": 1280,
+  "pageTitle": "dsh-sidebar-rail 拖拽修复架构图",
+  "title": "DSH SIDEBAR RAIL · 拖拽排序失效的{rd:根因}与{gr:修复}",
+  "subtitle": "来源：client.drag.js + DSH 0.2.2 官方编译产物 + 真 Chrome 对照实验 · 结构：事件流水线 + 根因对照",
+  "layers": [
+    { "id": "host", "label": "宿主 DOM", "color": "blue" },
+    { "id": "capture", "label": "抓取 / 单元层", "color": "cyan" },
+    { "id": "render", "label": "排序渲染层", "color": "green" },
+    { "id": "store", "label": "持久化", "color": "amber" },
+    { "id": "contrast", "label": "根因对照", "color": "red" }
+  ],
+  "flows": [
+    { "id": "pointer", "label": "指针事件", "color": "cyan" },
+    { "id": "call", "label": "函数调用", "color": "green" },
+    { "id": "write", "label": "写盘 / 还原", "color": "amber" },
+    { "id": "fail", "label": "失效路径", "color": "red", "dash": true },
+    { "id": "fix", "label": "修复方向", "color": "purple", "dash": true }
+  ],
+  "nodes": [
+    {
+      "id": "dom", "layer": "host", "x": 20, "y": 190, "w": 250, "h": 215,
+      "title": "宿主 DSH 0.2.2 · nav DOM",
+      "sub": "真实结构（官方 SidebarRoot）",
+      "lines": [
+        "{bl:nav} > div.panelEntry",
+        "  > button.panelRow",
+        "More 才是 nav 直接子",
+        "「取消固定」button 在 wrapper 内",
+        "该 button 已被插件 CSS 隐藏"
+      ],
+      "status": "ok"
+    },
+    {
+      "id": "capture", "layer": "capture", "x": 320, "y": 190, "w": 250, "h": 215,
+      "title": "抓取层 · client.drag.js",
+      "sub": "onRailPointerDown → sortUnitOf",
+      "lines": [
+        "closest(\"button\") 拿到被点按钮",
+        "sortUnitOf 上溯到 nav 直接子",
+        "排除 More / 取消固定",
+        "超 4px 阈值 → pendingDrag"
+      ],
+      "status": "ok"
+    },
+    {
+      "id": "render", "layer": "render", "x": 620, "y": 190, "w": 250, "h": 215,
+      "title": "排序与渲染",
+      "sub": "railItemsOf · applyNavOrder",
+      "lines": [
+        "排序单元 = nav 直接子",
+        "只改 CSS order + transform",
+        "170ms FLIP 让位，不重排 DOM",
+        ".dsr-dragging 半透明 .32"
+      ],
+      "status": "ok"
+    },
+    {
+      "id": "persist", "layer": "store", "x": 920, "y": 190, "w": 250, "h": 215,
+      "title": "持久化",
+      "sub": "localStorage",
+      "lines": [
+        "navOrder.v1 · 按 aria-label 记序",
+        "custom.v1 · 直接重排数组",
+        "松手写入，刷新后还原",
+        "展开 / 收起态共用一份顺序"
+      ],
+      "status": "ok"
+    },
+    {
+      "id": "old", "layer": "contrast", "x": 20, "y": 480, "w": 250, "h": 175,
+      "title": "旧逻辑 {rd:失效}",
+      "sub": ":scope > button",
+      "lines": [
+        "只取到 More（唯一直接子 button）",
+        "isMoreButton 过滤 → 排序项为空",
+        "抓取层与排序层不同层",
+        "drag-probe: navChanged = false"
+      ],
+      "dashed": true,
+      "status": "off",
+      "statusText": "旧"
+    },
+    {
+      "id": "new", "layer": "capture", "x": 320, "y": 480, "w": 480, "h": 175,
+      "title": "修复后 {gr:生效} · navUnitsOf / repButtonOf",
+      "sub": "排序单元统一 = nav 直接子（wrapper 或裸 button）",
+      "lines": [
+        "四处同层：抓取 / 排序 / 预览 / 落盘",
+        "sortUnitOf 从 button 上溯到 wrapper",
+        "兼容扁平结构（旧版本 DSH）",
+        "drag-probe: navChanged = true · 展开态同样 true"
+      ],
+      "status": "done"
+    }
+  ],
+  "groups": [
+    { "id": "contrast", "label": "对照实验 · 真 Chrome wrapper 夹具", "x": 10, "y": 460, "w": 810, "h": 215, "color": "red", "labelRight": true }
+  ],
+  "edges": [
+    { "from": "dom.r", "to": "capture.l", "flow": "pointer", "label": "命中", "labelSide": "above", "labelOffset": [0, -8] },
+    { "from": "capture.r", "to": "render.l", "flow": "call", "label": "拖拽", "labelSide": "above", "labelOffset": [0, -8] },
+    { "from": "render.r", "to": "persist.l", "flow": "write", "label": "写盘", "labelSide": "above", "labelOffset": [0, -8] },
+    { "from": "dom.b", "to": "old.t", "flow": "fail", "label": "不符", "rail": "x:14", "labelPos": [30, 440] },
+    { "from": "old.r", "to": "new.l", "flow": "fix", "label": "统一层", "labelSide": "above", "labelOffset": [0, -8] }
+  ],
+  "log": { "live": { "rows": 6 }, "title": "拖拽事件流（live）" },
+  "footer": {
+    "cwd": "E:\\obsidian\\obsidianDSH\\dsh-projects\\dsh-sidebar-rail",
+    "cmd": "node probes/drag-probe.cjs",
+    "note": "提交 7fdc551 · 旧逻辑 navChanged:false → 修复后 true · HEAD == origin/main"
+  }
+}
