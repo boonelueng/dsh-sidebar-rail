@@ -75,7 +75,7 @@ window.__ModuleLoader__.load({
     /** 诊断对象，挂在 window.__DSH_RAIL__ 供控制台核对 */
     const diag = {
       loaded: true,
-      version: "1.0.18",
+      version: "1.0.19",
       tagged: false,
       disabled: null,
       anchors: { root: false, nav: false, region: false, logo: false, foot: false, newButton: false },
@@ -86,6 +86,14 @@ window.__ModuleLoader__.load({
       floating: false,
       floatPos: null,
       settingsSection: false,
+      // 存储故障（隐私模式 / 配额写满 / 无痕句柄失效 / 帧分区）去重后列在这里。
+      // 与 errors 分开：errors 是「代码出错」，这里多半是「环境不给用」，
+      // 功能照常跑在内存态，只是这次会话不会持久化。
+      storageFaults: [],
+      // 功能开关快照：诊断里能看到「现在是哪几项开着」，省得让人去翻 localStorage
+      features: {},
+      // 上次卸载收摊时犯的错（卸载不该抛错，所以单独一格，不混进 errors）
+      teardownFaults: [],
       // 跨版本兼容：本插件不按版本号分支，只按「宿主真的提供了什么」行事。
       // 这里记录这次探测到的能力面，出问题时一眼能看出是哪一层降级了。
       compat: {
@@ -98,6 +106,10 @@ window.__ModuleLoader__.load({
         ctxEffect: false,
         sidebarCollapsed: null,
         railColumn: null,
+        // DOM 契约探测：官方锚点还认不认得出来、备用选择器命中了几层
+        anchorsOk: false,
+        anchorFallbacks: [],
+        minimized: false,
         notes: [],
       },
       errors: [],
@@ -190,6 +202,86 @@ window.__ModuleLoader__.load({
       return item.key;
     });
 
+    /**
+     * 统一的安全读盘 / 写盘通道。
+     *
+     * 为什么必须包起来：localStorage 的每一次调用都可能抛，而且是**四种不同原因**——
+     *   1. 隐私模式 / 站点数据被禁 ⇒ 取属性即抛 SecurityError；
+     *   2. 配额写满或磁盘坏 ⇒ setItem 抛 QuotaExceededError；
+     *   3. 无痕窗口关闭后 Storage 句柄失效 ⇒ 抛 InvalidStateError；
+     *   4. 第三方嵌 frame 被分区隔离 ⇒ 抛 SecurityError。
+     * 任何一个漏出来都会顺着 apply() 冒到宿主，轻则整块功能消失，重则前端启动失败。
+     * 所以读一律返回 null（调用方走默认值），写一律静默失败并记一条去重后的诊断。
+     *
+     * 另外 storage 对象本身可能不存在（老宿主 / 测试桩），连 window.localStorage 的
+     * 属性访问都要包在 try 里——那一步同样会抛。
+     */
+    function storageGet(key) {
+      try {
+        const store = window.localStorage;
+        if (store === null || store === undefined) return null;
+        const value = store.getItem(key);
+        return typeof value === "string" ? value : null;
+      } catch (err) {
+        noteStorageFault("get", key, err);
+        return null;
+      }
+    }
+
+    function storageSet(key, value) {
+      try {
+        const store = window.localStorage;
+        if (store === null || store === undefined) return false;
+        store.setItem(key, value);
+        return true;
+      } catch (err) {
+        noteStorageFault("set", key, err);
+        return false;
+      }
+    }
+
+    /** storageSet 的删除版：读不到坏数据时要能把它扔掉，否则每次启动都白抛一次 */
+    function storageRemove(key) {
+      try {
+        const store = window.localStorage;
+        if (store === null || store === undefined) return false;
+        store.removeItem(key);
+        return true;
+      } catch (err) {
+        noteStorageFault("remove", key, err);
+        return false;
+      }
+    }
+
+    /**
+     * 读 JSON 并**区分三种失败**：没写过 / 不是一个对象 / JSON 坏了。
+     *
+     * 前两种静默用默认值就够了；第三种说明盘上躺着一条永远解析不了的数据，
+     * 不删掉的话每次启动都白抛一次，而且用户改了设置也「存不进去一样」——
+     * 所以坏数据直接移除（它是垃圾，不是用户数据），并把这件事记进 diag。
+     */
+    function storageGetJSON(key) {
+      const raw = storageGet(key);
+      if (raw === null || raw === "") return null;
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        noteStorageFault("parse", key, err);
+        storageRemove(key);
+        return null;
+      }
+      if (parsed === null || typeof parsed !== "object") return null;
+      return parsed;
+    }
+
+    /** 同一条存储故障只记一次：sync 是高频循环，不去重能把 diag.errors 撑爆 */
+    function noteStorageFault(op, key, err) {
+      const text = "storage " + op + " " + key + ": " + String(err && err.message !== undefined ? err.message : err);
+      if (diag.storageFaults.indexOf(text) < 0) diag.storageFaults.push(text);
+      if (diag.errors.indexOf(text) < 0) diag.errors.push(text);
+    }
+
     /** 开关状态：缺省全开；读盘失败也当全开（宁可保持旧行为，不要突然少功能） */
     const featureState = {};
     FEATURE_KEYS.forEach(function (key) {
@@ -197,14 +289,8 @@ window.__ModuleLoader__.load({
     });
 
     function loadFeatures() {
-      let saved = null;
-      try {
-        const raw = window.localStorage.getItem(STORAGE_FEATURES);
-        if (raw !== null && raw !== "") saved = JSON.parse(raw);
-      } catch (err) {
-        saved = null;
-      }
-      if (saved !== null && typeof saved === "object") {
+      const saved = storageGetJSON(STORAGE_FEATURES);
+      if (saved !== null) {
         FEATURE_KEYS.forEach(function (key) {
           if (typeof saved[key] === "boolean") featureState[key] = saved[key];
         });
@@ -218,11 +304,7 @@ window.__ModuleLoader__.load({
       FEATURE_KEYS.forEach(function (key) {
         out[key] = featureState[key] === true;
       });
-      try {
-        window.localStorage.setItem(STORAGE_FEATURES, JSON.stringify(out));
-      } catch (err) {
-        diag.errors.push("features-save: " + String(err));
-      }
+      storageSet(STORAGE_FEATURES, JSON.stringify(out));
     }
 
     /** 读开关：未知名字一律返回 false（当作「没有这个功能」） */
@@ -509,6 +591,14 @@ window.__ModuleLoader__.load({
     function getReact() {
       if (reactRef !== undefined) return reactRef;
       try {
+        // require 只在 DSH 的模块加载器里存在。回归台（file:// 下的 <script>）没有它，
+        // 直接写裸名会抛 ReferenceError，而且这是「运行时错误」不是「拿不到 react」，
+        // 会被上面这层 try 吞掉之后再也分不清。先判存在性，缺了就当没有。
+        if (typeof require === "undefined" || require === null) {
+          reactRef = null;
+          diag.errors.push("react: require 不存在（非模块加载器环境）");
+          return reactRef;
+        }
         reactRef = require("react") || null;
       } catch (err) {
         reactRef = null;
@@ -592,18 +682,14 @@ window.__ModuleLoader__.load({
     }
 
     function loadEntries() {
-      try {
-        const raw = window.localStorage.getItem(STORAGE_CUSTOM);
-        if (raw === null) {
-          entries = dedupeEntries(DEFAULT_ENTRIES.map(sanitizeEntry).filter(Boolean));
-        } else {
-          const parsed = JSON.parse(raw);
-          const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed && parsed.entries) ? parsed.entries : [];
-          entries = dedupeEntries(list.slice(0, MAX_ENTRIES).map(sanitizeEntry).filter(Boolean));
-        }
-      } catch (err) {
-        diag.errors.push("load: " + String(err));
+      const parsed = storageGetJSON(STORAGE_CUSTOM);
+      if (parsed === null) {
+        // 没写过 / 读到坏数据（坏数据已在 storageGetJSON 里移除）一律回到内置条目。
+        // 这是「恢复默认」之外的第一层兜底：用户什么都不做也还能看到轨道。
         entries = dedupeEntries(DEFAULT_ENTRIES.map(sanitizeEntry).filter(Boolean));
+      } else {
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.entries) ? parsed.entries : [];
+        entries = dedupeEntries(list.slice(0, MAX_ENTRIES).map(sanitizeEntry).filter(Boolean));
       }
       diag.entries = entries.length;
     }
@@ -611,20 +697,13 @@ window.__ModuleLoader__.load({
     function saveEntries(next) {
       entries = dedupeEntries(next.slice(0, MAX_ENTRIES).map(sanitizeEntry).filter(Boolean));
       diag.entries = entries.length;
-      try {
-        window.localStorage.setItem(STORAGE_CUSTOM, JSON.stringify(entries));
-      } catch (err) {
-        diag.errors.push("save: " + String(err));
-      }
+      storageSet(STORAGE_CUSTOM, JSON.stringify(entries));
       renderRail();
     }
 
     function isDisabledBySwitch() {
-      try {
-        return window.localStorage.getItem(STORAGE_OFF) === "1";
-      } catch (err) {
-        return false;
-      }
+      // 读不到就当作「没被关掉」：总开关是 dsh 自己的存储，拿不到不代表用户关过。
+      return storageGet(STORAGE_OFF) === "1";
     }
 
     // ------------------------------------------------------- rail expand state
@@ -632,19 +711,13 @@ window.__ModuleLoader__.load({
     let railExpanded = false;
 
     function loadRailExpanded() {
-      try {
-        railExpanded = window.localStorage.getItem(STORAGE_EXPANDED) === "1";
-      } catch (err) {
-        railExpanded = false;
-      }
+      // 只有明确写了 "1" 才算展开；读不到、写坏了、值是别的（例如老版本留的 "true"）
+      // 一律回到收起——收起是安全侧，轨道窄，不会把会话区挤没。
+      railExpanded = storageGet(STORAGE_EXPANDED) === "1";
     }
 
     function saveRailExpanded() {
-      try {
-        window.localStorage.setItem(STORAGE_EXPANDED, railExpanded ? "1" : "0");
-      } catch (err) {
-        diag.errors.push("expand-save: " + String(err));
-      }
+      storageSet(STORAGE_EXPANDED, railExpanded ? "1" : "0");
     }
 
     /** 把展开态落到 root 上：属性驱动 CSS，变量驱动宽度；随后重量几何让会话区跟着让位 */
@@ -1003,14 +1076,30 @@ window.__ModuleLoader__.load({
     let stylesDispose = null;
 
     function installStyles() {
-      const existing = document.querySelector('style[data-plugin="' + PLUGIN_ID + '"]');
-      if (existing !== null) return function () {};
+      // 已经装过就复用：返回的 disposer 仍然要**真的把那条样式摘掉**，
+      // 不能像以前那样返回空函数——热替换时旧实例的 disposer 若什么都不做，
+      // 新实例又在 existing 分支提前 return，样式就永远没人负责回收。
+      // 这里两个分支都返回「按插件 id 清掉所有本插件样式节点」的函数，幂等。
+      const removeOwnStyles = function () {
+        try {
+          document.querySelectorAll('style[data-plugin="' + PLUGIN_ID + '"]').forEach(function (node) {
+            node.remove();
+          });
+        } catch (err) {
+          /* 卸载阶段 document 可能不可查询，忽略 */
+        }
+      };
+      // 幂等，但仍要保证「返回值能拆掉自己」。曾经写成「已有样式就直接 return」，
+      // 结果是第二个实例装的时候既不新增、也不接管那条样式的所有权；两个实例的
+      // 卸载器都以为自己没装过样式，样式就成了孤儿（重装一次就多一份）。
+      // 现在一律先清干净再装一条新的，保证始终只有一份、且归属当前实例。
+      removeOwnStyles();
       const style = document.createElement("style");
       style.dataset.plugin = PLUGIN_ID;
       style.textContent = CSS;
       document.head.append(style);
       return function () {
-        style.remove();
+        removeOwnStyles();
       };
     }
 
@@ -1218,6 +1307,21 @@ window.__ModuleLoader__.load({
       callModule("drag", "clearNav", [], null);
       // 悬浮层的把手与拖拽残留一并撤掉（悬浮这个偏好本身保留，下次锚点回来还能复现）
       callModule("float", "detach", [], null);
+      // 兜底清扫：上面按常量逐个摘，只要有哪个属性忘了登记就会漏。
+      // 这里按属性名前缀整片扫一遍，保证「插件痕迹」= 0，
+      // 因为 clearTags 不只用于卸载，也用于「已折叠 / 被开关关掉」的降级态。
+      try {
+        document
+          .querySelectorAll("[data-dsh-rail-root],[data-dsh-rail-nav],[data-dsh-rail-part]")
+          .forEach(function (node) {
+            node.removeAttribute(ATTR_ROOT);
+            node.removeAttribute(ATTR_NAV);
+            node.removeAttribute(ATTR_PART);
+            node.removeAttribute(ATTR_HIDE);
+          });
+      } catch (err) {
+        /* 文档正在被替换时查不到，忽略 */
+      }
       diag.tagged = false;
       diag.floating = false;
     }
@@ -1237,6 +1341,104 @@ window.__ModuleLoader__.load({
           if ((child.textContent || "").trim().length > 0) child.setAttribute(ATTR_HIDE, "1");
         });
       });
+    }
+
+    // ------------------------------------------------------- DOM 锚点兼容层
+    /**
+     * 官方的槽位锚点 `[data-slot="..."]` 是本插件唯一的挂载契约。
+     *
+     * 它比类名、比结构都稳（CSS Module 的哈希类名每次构建都变），但它**不是承诺**：
+     * DSH 升级时槽位改名、或者某次构建把 slot 渲染器换掉，锚点就会一夜之间消失，
+     * 而插件会静默退回原生布局——用户看到的就是「装了个插件但什么都没发生」。
+     *
+     * 所以每个锚点都配一串**由严到宽的备用选择器**，逐级回退：
+     *   1. 官方 data-slot（首选，语义最准）
+     *   2. 官方留在同一位置的稳定 class 片段（只取不含构建哈希的那半截）
+     *   3. 结构性探测（面板列表 nav → 它的父节点；品牌区 → nav 的第一个前置兄弟）
+     *
+     * 每次回退都记进 diag.compat.anchorFallbacks，用户贴一份诊断就能看出
+     * 「在哪个版本上退到了第几级」——这正是修兼容问题要的第一个信息。
+     */
+    const ANCHOR_FALLBACKS = {
+      workspaces: {
+        selectors: ['[data-slot="sidebar.workspaces"]'],
+        // 备用：官方侧边栏的会话区容器class里带 workspaces 语义字样
+        fallback: '[class*="workspaces" i]',
+      },
+      panellist: {
+        selectors: ['[data-slot="sidebar.panellist"]'],
+        // 备用：面板图标列表在 nav 里，slot 丢了也要能靠 nav 找到它
+        fallback: null,
+      },
+      brand: {
+        selectors: ['[data-slot="sidebar.brand.mark"]'],
+        fallback: '[class*="brand" i]',
+      },
+      settings: {
+        selectors: ['[data-slot="sidebar.settings"]'],
+        fallback: null,
+      },
+    };
+
+    /**
+     * 按锚点键找节点。返回 { node, via } —— via 说明命中在第几级，
+     * null 表示这个锚点在本版本上彻底找不到。
+     */
+    function findAnchor(key, scope) {
+      const spec = ANCHOR_FALLBACKS[key];
+      if (spec === undefined) return { node: null, via: null };
+      const within = scope !== undefined && scope !== null ? scope : document;
+      for (let i = 0; i < spec.selectors.length; i += 1) {
+        let hit = null;
+        try {
+          hit = within.querySelector(spec.selectors[i]);
+        } catch (err) {
+          hit = null;
+        }
+        if (hit !== null) return { node: hit, via: "slot" };
+      }
+      // 二级：结构推断。只对真的能推断的锚点做，猜错比没有更糟。
+      if (key === "panellist") {
+        // 面板列表：找 nav。官方侧边栏里的导航列就是唯一带 nav 的那个。
+        let nav = null;
+        try {
+          nav = within.querySelector("nav");
+        } catch (err) {
+          nav = null;
+        }
+        if (nav !== null) return { node: nav, via: "nav" };
+        return { node: null, via: null };
+      }
+      if (spec.fallback !== null) {
+        let hit = null;
+        try {
+          hit = within.querySelector(spec.fallback);
+        } catch (err) {
+          hit = null;
+        }
+        if (hit !== null) return { node: hit, via: "class" };
+      }
+      return { node: null, via: null };
+    }
+
+    /** 记录一次锚点降级：只记变化，sync 每帧都会调，不去重能刷爆诊断 */
+    function setAnchorFlag(key, ok) {
+      const map = { workspaces: "region", panellist: "nav", brand: "logo", settings: "foot" };
+      const field = map[key];
+      if (field === undefined) return;
+      diag.anchors[field] = ok === true;
+    }
+
+    function noteAnchor(key, via) {
+      const list = diag.compat.anchorFallbacks;
+      const tag = key + ":" + via;
+      if (list.indexOf(tag) >= 0) return;
+      // 同一个锚点只保留最新一档，避免「退过又回来」之后列表越来越长
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i].indexOf(key + ":") === 0) list.splice(i, 1);
+      }
+      if (via !== "slot") list.push(tag);
+      if (via === null) diag.compat.notes.push("anchor " + key + ": not found");
     }
 
     function isCollapsed() {
@@ -1273,21 +1475,34 @@ window.__ModuleLoader__.load({
         }
         diag.disabled = null;
 
-        const wsSlot = document.querySelector(SEL_WORKSPACES);
+        // 兼容层命中后还要走「把它换成真正的会话区容器」这一步：
+        //   一级 slot 命中的是 slot 自身，容器是它的父节点；
+        //   二级结构推断命中的**已经**是容器本身，父节点是外层列，
+        //   再往上取一档会让整个布局错位（region 指到列上、并列布局失效）。
+        // 判据用 tagName：slot 在官方实现里是 span/div，会话区容器是 div，
+        // 所以这里按「via 是不是结构推断」分叉，不猜 DOM。
+        const wsHit = findAnchor("workspaces");
+        noteAnchor("workspaces", wsHit.via);
+        setAnchorFlag("workspaces", wsHit.node !== null);
+        const wsSlot = wsHit.node;
         if (wsSlot === null) {
-          diag.anchors.region = false;
+          diag.compat.anchorsOk = false;
           clearTags();
           return;
         }
-        const region = wsSlot.parentElement;
+        const region = wsHit.via === "slot" ? wsSlot.parentElement : wsSlot;
         if (region === null) {
           clearTags();
           return;
         }
         diag.anchors.region = true;
 
-        const panelSlot = document.querySelector(SEL_PANELLIST);
-        const nav = panelSlot === null ? null : panelSlot.closest("nav");
+        const panelHit = findAnchor("panellist");
+        noteAnchor("panellist", panelHit.via);
+        setAnchorFlag("panellist", panelHit.node !== null);
+        const panelSlot = panelHit.node;
+        // slot 命中时节点是 slot 本身，要往上找 nav；结构推断命中时节点**就是** nav
+        const nav = panelSlot === null ? null : panelSlot.tagName === "NAV" ? panelSlot : panelSlot.closest("nav");
         const root = nav !== null && nav.parentElement !== null ? nav.parentElement : region.parentElement;
         if (root === null) {
           clearTags();
@@ -1295,6 +1510,7 @@ window.__ModuleLoader__.load({
         }
         diag.anchors.root = true;
         diag.anchors.nav = nav !== null;
+        diag.compat.anchorsOk = true;
 
         root.setAttribute(ATTR_ROOT, "1");
         root.setAttribute(ATTR_NAV, nav !== null ? "1" : "0");
@@ -1309,12 +1525,18 @@ window.__ModuleLoader__.load({
         }
         region.setAttribute(ATTR_PART, "region");
 
-        const brand = root.querySelector(SEL_BRAND);
+        const brandHit = findAnchor("brand", root);
+        noteAnchor("brand", brandHit.via);
+        setAnchorFlag("brand", brandHit.node !== null);
+        const brand = brandHit.node;
         const logo = brand === null ? null : directChildOf(root, brand);
         if (logo !== null) logo.setAttribute(ATTR_PART, "logo");
         diag.anchors.logo = logo !== null;
 
-        const settingsSlot = root.querySelector(SEL_SETTINGS);
+        const settingsHit = findAnchor("settings", root);
+        noteAnchor("settings", settingsHit.via);
+        setAnchorFlag("settings", settingsHit.node !== null);
+        const settingsSlot = settingsHit.node;
         const foot = settingsSlot === null ? null : directChildOf(root, settingsSlot);
         if (foot !== null && foot !== nav && foot !== region) foot.setAttribute(ATTR_PART, "foot");
         diag.anchors.foot = foot !== null;
@@ -1450,33 +1672,80 @@ window.__ModuleLoader__.load({
       retryTimer = window.setTimeout(tick, 0);
     }
 
+    /**
+     * 卸载 / 热替换时把插件留下的东西全部收走。
+     *
+     * 原则：**每一处 addEventListener 都要有对应的 removeEventListener，
+     * 每一个全局标记都要被拔掉，每一个定时器都要被清掉**。顺序按
+     * 「先停产生者（observer / 定时器 / 循环），再清产物（DOM 标记 / 样式）」，
+     * 否则清完之后 observer 还会醒一次，重新把标记打回去。
+     *
+     * 这里的每一步都单独兜底：teardown 抛错会让宿主的热替换卡住，
+     * 那比重启后留下一条残留样式严重得多。
+     */
+    /**
+     * 收摊，并**返回自己在收摊时犯的错**。
+     *
+     * 返回值是给卸载路径看的：宿主 effect 会调它，但 effect 的返回值只被当清理函数、
+     * 不会有人检查里面抛了什么。旧实现里 teardown 一旦抛错，后面所有清理步骤全被跳过，
+     * 界面留着一半插件的痕迹、日志里却什么都没有。现在每一步都吞掉异常并记下来，
+     * 最后把清单交出去 —— 谁想知道清理干不干净，看这一行就知道。
+     */
     function teardown() {
+      const faults = [];
+      const soft = function (label, fn) {
+        try {
+          fn();
+        } catch (err) {
+          faults.push(label + ": " + String(err && err.message ? err.message : err));
+        }
+      };
       if (observer !== null) {
-        observer.disconnect();
+        soft("observer", function () { observer.disconnect(); });
         observer = null;
       }
       if (rafId !== 0) {
-        (window.cancelAnimationFrame || window.clearTimeout)(rafId);
+        soft("raf", function () { (window.cancelAnimationFrame || window.clearTimeout)(rafId); });
         rafId = 0;
       }
+      // 两处 setTimeout：窗口重试 tick 与诊断上报的合帧定时器。
+      // 上报那个以前没人清：插件卸载后它还会醒一次，往已经拆掉的频道里发报告。
       if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
+        soft("retryTimer", function () { window.clearTimeout(retryTimer); });
         retryTimer = null;
       }
+      if (reportTimer !== null) {
+        soft("reportTimer", function () { window.clearTimeout(reportTimer); });
+        reportTimer = null;
+      }
       if (resizeHandler !== null) {
-        window.removeEventListener("resize", resizeHandler);
+        soft("resize", function () { window.removeEventListener("resize", resizeHandler); });
         resizeHandler = null;
       }
-      callModule("drag", "cancel", [], null);
-      callModule("settings", "closeEditor", [], null);
-      clearTags();
-      callModule("settings", "clearHost", [], null);
+      soft("drag.cancel", function () { callModule("drag", "cancel", [], null); });
+      soft("float.detach", function () { callModule("float", "detach", [], null); });
+      soft("settings.closeEditor", function () { callModule("settings", "closeEditor", [], null); });
+      soft("clearTags", function () { clearTags(); });
+      soft("settings.clearHost", function () { callModule("settings", "clearHost", [], null); });
       if (stylesDispose !== null) {
-        stylesDispose();
+        const dispose = stylesDispose;
         stylesDispose = null;
+        soft("styles", dispose);
       }
+      // 兜底：把还挂在文档上的插件样式与挂载点再扫一遍。
+      // 正常情况下上面两步已经清干净，这一扫是为了「模块抛错导致某一步被跳过」时
+      // 不留孤儿 —— 一条 <style id> 残留就能让整个界面在重装后变形。
+      soft("style-sweep", function () {
+        document.querySelectorAll('style[data-plugin="' + PLUGIN_ID + '"]').forEach(function (node) {
+          node.remove();
+        });
+      });
       diag.tagged = false;
       diag.loaded = false;
+      diag.anchors = { root: false, nav: false, region: false, logo: false, foot: false, newButton: false };
+      // 收摊时的错不算「运行时报错」（界面已经拆了），统一放这里，别污染 errors
+      diag.teardownFaults = faults;
+      return faults;
     }
 
     // --------------------------------------------------- input actions capture
@@ -1495,6 +1764,13 @@ window.__ModuleLoader__.load({
     function SettingsSectionSlot(props) {
       return callModule("settings", "SettingsSection", [props], null);
     }
+
+    /**
+     * 当前这份实例的卸载器。宿主可能重复调用 apply（热替换、或另一个 profile
+     * 复用同一个模块对象），每份实例都必须能把自己那一份收走；
+     * 这里记着「最新那份」，新实例装配前会先把旧的收掉。
+     */
+    let disposeCurrent = null;
 
     // ------------------------------------------------------------------- apply
     /**
@@ -1628,9 +1904,31 @@ window.__ModuleLoader__.load({
         scheduleReport();
       });
 
+      // 热替换 / 反复装配：先把上一份实例的卸载器跑掉，再装新的。
+      // 不做这一步会留下「两个内核同时标记同一块 DOM」的局面 —— 后装的那份
+      // 卸载时以为自己是独生子，留下的残留其实属于前一份，而前一份的卸载器
+      // 已经没人调用了。宁可装之前先拆干净的。
+      if (typeof disposeCurrent === "function") disposeCurrent();
+
       if (typeof ctx.effect === "function") {
         ctx.effect(function () {
-          return teardown;
+          // 不把 teardown 直接交给宿主：清理函数一旦抛错，宿主侧只会在控制台留一行，
+          // 且它之后的清理就断了。这里自己接住，把结果记进 diag.teardownFaults。
+          const dispose = function () {
+            if (disposeCurrent === dispose) disposeCurrent = null;
+            diag.__trace = (diag.__trace || []); diag.__trace.push("dispose@apply-effect");
+            try {
+              const faults = teardown();
+              diag.__trace.push("teardown-returned:" + JSON.stringify(faults));
+              if (Array.isArray(faults) && faults.length > 0) {
+                diag.teardownFaults = faults;
+              }
+            } catch (err) {
+              diag.teardownFaults = ["teardown: " + String(err && err.message ? err.message : err)];
+            }
+          };
+          disposeCurrent = dispose;
+          return dispose;
         }, "dsh-sidebar-rail: sidebar rail layout");
       }
     }

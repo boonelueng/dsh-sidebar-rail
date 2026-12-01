@@ -49,8 +49,10 @@ window.__ModuleLoader__.load({
      *    且不会像 window 监听那样在每个 mousemove 上跑一遍冒泡。
      */
     let floating = false;
-    let floatX = 12;
-    let floatY = 120;
+    /** 默认落点：靠左侧、略低于顶部，避开标题栏（数值沿用历史行为） */
+    const FLOAT_DEFAULT = { x: 12, y: 120 };
+    let floatX = FLOAT_DEFAULT.x;
+    let floatY = FLOAT_DEFAULT.y;
     let gripEl = null;
     let floatRoot = null;
     let floatDrag = null;
@@ -65,17 +67,48 @@ window.__ModuleLoader__.load({
     let floatROTarget = null;
 
     function loadFloat() {
+      let raw = null;
       try {
-        const raw = window.localStorage.getItem(STORAGE_FLOAT);
-        const v = raw === null ? null : JSON.parse(raw);
-        if (v !== null && typeof v === "object") {
-          floating = v.on === true;
-          if (Number.isFinite(v.x)) floatX = v.x;
-          if (Number.isFinite(v.y)) floatY = v.y;
-        }
+        raw = window.localStorage.getItem(STORAGE_FLOAT);
       } catch (err) {
-        floating = false;
+        // 隐私模式 / 分区帧：取不到就当作「从未悬浮过」，坐标一并回到初始值。
+        // 只把 floating 置 false 而留着上次的 floatX/floatY 是不行的——
+        // 下次一开悬浮就落在上次的位置，用户会以为「它自己乱跑」。
+        diag.errors.push("float-load: " + String(err));
+        resetFloatState();
+        return;
       }
+      if (raw === null || raw === "") return;
+      let v = null;
+      try {
+        v = JSON.parse(raw);
+      } catch (err) {
+        // 坏数据删掉再回到初始态，否则每次启动都白抛一次
+        diag.errors.push("float-parse: " + String(err));
+        try {
+          window.localStorage.removeItem(STORAGE_FLOAT);
+        } catch (e2) {
+          /* 删不掉不影响本次 */
+        }
+        resetFloatState();
+        return;
+      }
+      if (v === null || typeof v !== "object") {
+        resetFloatState();
+        return;
+      }
+      floating = v.on === true;
+      if (Number.isFinite(v.x)) floatX = v.x;
+      if (Number.isFinite(v.y)) floatY = v.y;
+      // 坐标越界（外接屏拔掉、分辨率变小）不当场修：applyFloat 的夹取会处理，
+      // 那里能看到视口大小，这里看不到。
+    }
+
+    /** 回到「从未悬浮过」的初始态；不动持久化数据，调用方决定要不要删 */
+    function resetFloatState() {
+      floating = false;
+      floatX = FLOAT_DEFAULT.x;
+      floatY = FLOAT_DEFAULT.y;
     }
 
     function saveFloat() {
@@ -235,6 +268,26 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------- grip handle
+    /**
+     * 抓取条上的具名处理器。
+     *
+     * 原先 dblclick / keydown 用的是匿名函数：removeGrip 只 remove() 节点，靠节点
+     * 一起被丢弃来「连带」摘掉监听器。节点是我们建的、remove 后确实跟着没，但
+     * 那样清理不可验证——探针只能断言「节点不在了」，没法断言「监听器已摘」。
+     * 改成具名函数后在 removeGrip 里显式 removeEventListener：行为完全不变，
+     * 但卸载路径从「依赖 remove 的副作用」变成「显式摘除」，可以逐条核对。
+     */
+    function onGripToggle() {
+      setFloating(false);
+    }
+
+    function onGripKeyDown(event) {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        setFloating(false);
+      }
+    }
+
     function ensureGrip(root) {
       if (gripEl !== null && gripEl.isConnected) {
         // 拖动中这几条变换由 paintFloatDelta 独占，别再插一手写变量，
@@ -262,15 +315,8 @@ window.__ModuleLoader__.load({
       gripEl.style.setProperty("--dsr-float-y", Math.round(floatY) + "px");
       gripEl.style.setProperty("--dsr-float-w", api.railWidth() + "px");
       gripEl.addEventListener("pointerdown", onGripPointerDown);
-      gripEl.addEventListener("dblclick", function () {
-        setFloating(false);
-      });
-      gripEl.addEventListener("keydown", function (event) {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          setFloating(false);
-        }
-      });
+      gripEl.addEventListener("dblclick", onGripToggle);
+      gripEl.addEventListener("keydown", onGripKeyDown);
       document.body.appendChild(gripEl);
       void root;
     }
@@ -318,6 +364,19 @@ window.__ModuleLoader__.load({
 
     function removeGrip() {
       if (gripEl !== null) {
+        // 显式逐条摘除：不依赖 remove() 连带丢弃监听器这件事。
+        // 顺序按「先摘事件、再摘节点」，这样即便某一步抛错（桩环境 / 老浏览器），
+        // 后面的仍然会执行到，不会留下半个带监听器的孤儿节点。
+        try {
+          gripEl.removeEventListener("pointerdown", onGripPointerDown);
+          gripEl.removeEventListener("dblclick", onGripToggle);
+          gripEl.removeEventListener("keydown", onGripKeyDown);
+          gripEl.removeEventListener("pointermove", onGripPointerMove);
+          gripEl.removeEventListener("pointerup", onGripPointerUp);
+          gripEl.removeEventListener("pointercancel", onGripPointerUp);
+        } catch (err) {
+          diag.errors.push("grip-detach: " + String(err));
+        }
         gripEl.remove();
         gripEl = null;
       }

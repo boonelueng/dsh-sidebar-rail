@@ -137,8 +137,15 @@ async function main() {
       if (!p) return { x: 0, y: 0 };
       const bad = 'button,a[href],input,textarea,select,option,label,summary,[contenteditable],[role="button"]';
       const r = p.getBoundingClientRect();
-      for (let y = Math.round(r.bottom) - 40; y > r.top + 60; y -= 12) {
-        for (let x = Math.round(r.left) + 24; x < r.right - 24; x += 24) {
+      // 视口夹紧：面板常被拖到视口下沿之下（上一轮留下的位置），
+      // 从 bottom 往上找会整段落在视口外，elementFromPoint 一律返回 null，
+      // 最后退回兜底坐标，拖的其实是视口外的一点——点击根本没进面板。
+      const top = Math.max(r.top + 60, 8);
+      const bottom = Math.min(r.bottom - 40, window.innerHeight - 40);
+      const left = Math.max(r.left + 24, 8);
+      const right = Math.min(r.right - 24, window.innerWidth - 24);
+      for (let y = Math.round(bottom); y > top; y -= 12) {
+        for (let x = Math.round(left); x < right; x += 24) {
           const el = document.elementFromPoint(x, y);
           if (!el || !p.contains(el) || el.closest(bad)) continue;
           return { x: x, y: y };
@@ -283,6 +290,11 @@ async function main() {
     // ------------------------------------------------- 3. 关掉「拖动面板移动窗口」
     // 拖动入口已经提升到整块面板（任意位置都能拖），所以这里也从面板正文起拖。
     await clickFeature("drag");
+    // 关掉打开设置这一步的滚动：回归台在「窗口已经滚下去」的状态下打开弹层时，
+    // 浏览器会顺着 focus 把视口滚到底，弹层被推到 y=900 之下，后面所有坐标都落在
+    // 视口外。真实宿主里页面不滚动不会遇到，属于回归台自身的副作用，这里复位即可。
+    await evalJs("window.scrollTo(0, 0)");
+    await sleep(80);
     const g1 = await panelBox();
     const g1Point = await freePoint();
     const g1Drag = await dragReadOnly(g1Point);

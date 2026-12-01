@@ -60,6 +60,18 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- editor
     let editorHost = null;
+    /**
+     * 编辑器 mask 上的那段 mousedown 处理器。
+     *
+     * 必须提到模块作用域并留一个具名引用：以前是匿名函数，closeEditor 只能靠
+     * 「把 mask 节点整个 remove()」连带把监听器一起丢掉。节点是我们建的，remove 后
+     * 监听器确实跟着没，但一旦将来改成复用节点（或某次提前 return 跳过了 remove），
+     * 匿名函数就再也摘不掉——这正是「卸载后还有半个弹层在吃鼠标」的经典形态。
+     * 留名之后 closeEditor 可以显式摘，行为与之前完全一致，只是不再依赖 remove 的副作用。
+     */
+    function onEditorMaskDown(event) {
+      if (event.target === editorHost) closeEditor();
+    }
     let editDraft = [];
     let editIndex = null;
     let editShowImport = false;
@@ -74,9 +86,7 @@ window.__ModuleLoader__.load({
       editImportText = "";
       editNote = "";
       editorHost = el("div", { className: "dsr-mask" }, null);
-      editorHost.addEventListener("mousedown", function (event) {
-        if (event.target === editorHost) closeEditor();
-      });
+      editorHost.addEventListener("mousedown", onEditorMaskDown);
       document.body.appendChild(editorHost);
       document.addEventListener("keydown", onEditorKeydown, true);
       renderEditor();
@@ -85,6 +95,7 @@ window.__ModuleLoader__.load({
     function closeEditor() {
       document.removeEventListener("keydown", onEditorKeydown, true);
       if (editorHost !== null) {
+        editorHost.removeEventListener("mousedown", onEditorMaskDown);
         editorHost.remove();
         editorHost = null;
       }

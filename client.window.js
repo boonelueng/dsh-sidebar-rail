@@ -99,8 +99,10 @@ window.__ModuleLoader__.load({
     let headerEl = null;
 
     let mode = MODE_NORMAL;
-    let posX = 0;
-    let posY = 0;
+    /** 首次接管时的默认落位（数值与历史行为一致，不改用户已存的数据格式） */
+    const DEFAULT_POS = { x: 0, y: 0 };
+    let posX = DEFAULT_POS.x;
+    let posY = DEFAULT_POS.y;
     let drag = null;
     let dragRaf = 0;
     let dragPending = null;
@@ -125,14 +127,25 @@ window.__ModuleLoader__.load({
     function loadState() {
       try {
         const raw = window.localStorage.getItem(STORAGE_WIN);
-        if (raw === null) return;
+        if (raw === null || raw === "") return;
         const saved = JSON.parse(raw);
         if (saved === null || typeof saved !== "object") return;
         if (saved.mode === MODE_DRAGGED || saved.mode === MODE_NORMAL) mode = saved.mode;
         if (Number.isFinite(saved.x)) posX = Math.round(saved.x);
         if (Number.isFinite(saved.y)) posY = Math.round(saved.y);
       } catch (err) {
-        // 读到脏数据就当没读过：用默认状态继续，不因此中断整个模块
+        // 读到脏数据就当没读过：用默认状态继续，不因此中断整个模块。
+        // 但坏数据要顺手删掉 —— 留着它每次打开设置都白抛一次，
+        // 而且拖动后的新位置写得进去也「看起来没存上」。
+        pushError("loadState 失败，已清掉坏数据：" + String(err));
+        try {
+          window.localStorage.removeItem(STORAGE_WIN);
+        } catch (e2) {
+          /* 删不掉不影响本次：下面按默认值继续 */
+        }
+        mode = MODE_NORMAL;
+        posX = DEFAULT_POS.x;
+        posY = DEFAULT_POS.y;
       }
     }
 

@@ -11,6 +11,7 @@ drag-probe-result.json
 float-probe-result.json
 window-probe-result.json
 features-probe-result.json
+lifecycle-probe-result.json
 verify-drag-result.json
 verify-audit-result.json
 shot-*.png

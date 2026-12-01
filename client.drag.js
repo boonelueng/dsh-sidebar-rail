@@ -23,6 +23,13 @@ window.__ModuleLoader__.load({
     let activeDrag = null;
 
     const DRAG_THRESHOLD = 4;
+    /**
+     * 顺序表长度上限。
+     * 正常侧边栏也就十来个面板；超过这个数要么是数据坏了、要么是被人塞进去的，
+     * 保留下来只会让每次 sync 多比一轮 rank Map。切片而不是报错——多出来的顺序
+     * 只是「排不上号」，不会让已有顺序失效。
+     */
+    const MAX_NAV_ORDER = 200;
 
     function navKeyOf(btn) {
       if (btn === null || btn === undefined) return "";
@@ -87,19 +94,57 @@ window.__ModuleLoader__.load({
     }
 
     function loadNavOrder() {
+      // 顺序表可能来自任何一次旧版本写入，逐项过滤：
+      // 非字符串、空串、超长串都不该进 rank Map —— 它们既排不出顺序，
+      // 又会让 navOrder 无限长大。长度上限与条目 label 的 40 字上限同量级。
+      let raw = null;
       try {
-        const raw = window.localStorage.getItem(api.STORAGE_NAV_ORDER);
-        const parsed = raw === null ? [] : JSON.parse(raw);
-        navOrder = Array.isArray(parsed) ? parsed.map(String) : [];
+        raw = window.localStorage.getItem(api.STORAGE_NAV_ORDER);
       } catch (err) {
+        api.pushError("nav-order-load: " + String(err));
         navOrder = [];
+        return;
       }
+      if (raw === null || raw === "") {
+        navOrder = [];
+        return;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        // 盘上是一条永远解析不了的数据：留着它每次启动都白抛一次，而且新顺序
+        // 会被它顶掉，用户会觉得「拖了没保存」。直接丢掉，回到原生顺序。
+        api.pushError("nav-order-parse: " + String(err));
+        try {
+          window.localStorage.removeItem(api.STORAGE_NAV_ORDER);
+        } catch (e2) {
+          /* 删不掉就算了，下次启动再抛一次同样的错，不影响本次 */
+        }
+        navOrder = [];
+        return;
+      }
+      const list = Array.isArray(parsed) ? parsed : [];
+      const seen = new Set();
+      const kept = [];
+      for (let i = 0; i < list.length && kept.length < MAX_NAV_ORDER; i += 1) {
+        const item = list[i];
+        if (typeof item !== "string") continue;
+        const key = item.trim();
+        if (key.length === 0 || key.length > 128) continue;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        kept.push(key);
+      }
+      navOrder = kept;
     }
 
     function saveNavOrder() {
       try {
         window.localStorage.setItem(api.STORAGE_NAV_ORDER, JSON.stringify(navOrder));
       } catch (err) {
+        // 写不进去（配额满 / 隐私模式）不影响本次会话的顺序：navOrder 在内存里，
+        // applyNavOrder 照常生效，只是下次启动会回到原生顺序。
         api.pushError("nav-order-save: " + String(err));
       }
     }
@@ -391,6 +436,8 @@ window.__ModuleLoader__.load({
       document.querySelectorAll(".dsr-ghost").forEach(function (node) {
         node.remove();
       });
+      // 容器监听器一并摘掉：卸载路径走的正是 cancel（见内核 teardown）
+      detachContainers();
       navEl = null;
     }
 
@@ -423,11 +470,36 @@ window.__ModuleLoader__.load({
       window.addEventListener("pointercancel", onDragPointerUp, true);
     }
 
+    /**
+     * 已绑定的容器。
+     *
+     * dataset 上的 dsrDragBound 标记只是为了「别重复绑」，它不能让监听器被摘掉：
+     * 内核退回原生布局时 nav 节点由 React 复用而不是销毁，标记还在、监听器也还在，
+     * 于是插件已停用却仍能从图标上拖出 ghost —— 这就是「卸载没清干净」的形态。
+     * 所以这里留一份强引用，clearNav / cancel 时显式逐条摘除并清标记。
+     */
+    let boundContainers = [];
+
     function attachDrag(container) {
       if (container === null || container === undefined) return;
       if (container.dataset.dsrDragBound === "1") return;
       container.dataset.dsrDragBound = "1";
       container.addEventListener("pointerdown", onRailPointerDown);
+      if (boundContainers.indexOf(container) < 0) boundContainers.push(container);
+    }
+
+    /** 把所有已绑容器的监听器摘掉；节点可能已被移除，所以每一步都单独兜底 */
+    function detachContainers() {
+      for (let i = 0; i < boundContainers.length; i += 1) {
+        const node = boundContainers[i];
+        try {
+          node.removeEventListener("pointerdown", onRailPointerDown);
+          if (node.dataset) delete node.dataset.dsrDragBound;
+        } catch (err) {
+          api.pushError("detach-container: " + String(err));
+        }
+      }
+      boundContainers = [];
     }
 
     // ------------------------------------------------------------------ 导出
@@ -450,6 +522,10 @@ window.__ModuleLoader__.load({
 
     /** 内核退回原生布局时调用：nav 引用失效，顺序仍留在 localStorage */
     function clearNav() {
+      // nav 节点通常被 React 复用而不是销毁：只把引用置空的话，dsrDragBound 标记
+      // 与 pointerdown 监听器都还在节点上，插件自称「已退回原生布局」却仍能拖。
+      // 所以这里连同容器监听器一起摘掉（顺序数据不动，下次 sync 重新绑即可）。
+      detachContainers();
       navEl = null;
     }
 

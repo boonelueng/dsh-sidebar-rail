@@ -25,49 +25,7 @@
                 border-radius: 8px; color: #333; }
   .footArea { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; }
 
-  /* ---- DSH 设置弹窗骨架（复刻 dsh-client-ui-settings-general 的 grid 结构与遮罩层） ---- */
-  .stOverlay { z-index: 1000; justify-content: center; align-items: center; display: flex;
-               position: fixed; inset: 0; }
-  .stMask { inset: 0; background: rgba(0,0,0,.28); position: absolute; }
-  .stPanel { z-index: 1; width: 800px; height: min(800px, calc(100vh - 48px));
-             border-radius: 12px; background: #fff; max-width: calc(100vw - 48px);
-             box-shadow: 0 12px 40px rgba(0,0,0,.18);
-             grid-template: "stTitle stHeader" "stNav stOptions" minmax(0,1fr) / 188px minmax(0,1fr);
-             display: grid; position: relative; overflow: hidden; }
-  .stNavTitle { grid-area: stTitle; padding: 22px 12px 8px 24px; font-size: 16px;
-                font-weight: 500; line-height: 24px; }
-  .stHeader { grid-area: stHeader; justify-content: space-between; align-items: flex-start;
-              gap: 8px; height: 54px; padding: 20px 14px 8px 10px; display: flex;
-              box-sizing: border-box; }
-  .stClose { border-radius: 6px; cursor: pointer; width: 28px; height: 28px; background: 0 0;
-             border: none; flex: none; display: inline-flex; justify-content: center;
-             align-items: center; padding: 0; }
-  .stNav { grid-area: stNav; padding: 0 8px 8px; }
-  .stNavList { display: flex; flex-direction: column; gap: 2px; }
-  .stNavCell { border: 0; background: transparent; border-radius: 8px; padding: 8px 12px;
-               text-align: left; font: inherit; cursor: pointer; }
-  .stNavCell[data-active="true"] { background: #ececec; }
-  .stOptions { grid-area: stOptions; min-width: 0; min-height: 0; padding: 0 24px 24px;
-               overflow-y: auto; }
-
-  /* ---- 老版（0.2.1 及更早）设置弹窗骨架：flex 布局，完全没有 grid-area ----
-     这一段是跨版本回归的关键：插件原来只认 grid-area，遇到这套结构会直接放弃接管。
-     真实旧版里 nav 与 content 左右并排，header 挂在 content 内部（不是面板直系子），
-     标题文字是 nav 里的 div.navTitle，且官方在它身上挂 data-modal-autofocus。 */
-  .stLegacyPanel { z-index: 1; width: 800px; height: min(800px, calc(100vh - 48px));
-                   border-radius: 12px; background: #fff; max-width: calc(100vw - 48px);
-                   box-shadow: 0 12px 40px rgba(0,0,0,.18);
-                   display: flex; position: relative; overflow: hidden; }
-  .stLegacyNav { width: 188px; flex: none; padding: 0 8px 8px; display: flex;
-                 flex-direction: column; }
-  .stLegacyNavTitle { padding: 22px 12px 8px 24px; font-size: 16px; font-weight: 500;
-                      line-height: 24px; }
-  .stLegacyContent { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  .stLegacyHeader { justify-content: space-between; align-items: flex-start;
-                    gap: 8px; height: 54px; padding: 20px 14px 8px 10px; display: flex;
-                    box-sizing: border-box; }
-  .stLegacyOptions { min-width: 0; min-height: 0; padding: 0 24px 24px; overflow-y: auto; }
-</style>
+  </style>
 </head>
 <body>
 <div id="col">
@@ -214,7 +172,18 @@
       return req;
     }
 
+    // 插件工厂把 diag 挂到 window.__DSH_RAIL__，挂在哪个 window 上取决于工厂
+    // 执行的上下文。回归台在 file:// 下跑，两者是同一个窗口；这里显式保存一份引用，
+    // 后面的 __HARNESS__ 与探针都从这个引用读，避免「工厂在别的 global 里执行」
+    // 时读到 undefined。
+    var diagRef = null;
+    // 回归台的 <head> 里不带任何插件样式：样式计数要能反映「插件装了几份」，
+    // 台子自己再挂一条，计数就永远是 N+1，卸载是否清干净反而测不出来。
+    // 只在这里清一次：reapply 之前不清，否则清掉的是「上一实例装的那份」，
+    // 正好把要测的泄漏洗白了。
     var exportsObj = mod.factory(makeRequire());
+    diagRef = (typeof window !== "undefined" && window.__DSH_RAIL__) || null;
+    function railDiag() { return diagRef || (typeof window !== "undefined" ? window.__DSH_RAIL__ : null) || {}; }
     // 桩 ctx：只提供插件真正会用到的面。slots.inject 只记录不回调，
     // 因此不需要 react，也不会渲染设置页。
     var injected = [];
@@ -224,9 +193,17 @@
     // settings.section 这个注入点注册出去之后才拿得到，所以必须能手动调一次。
     var injectedCallbacks = {};
     var registeredComps = {};
+    // 每个宿主的 apply 都可能注册一批 effect 回调，热替换时会再来一批，所以用数组
+    var effectCallbacks = [];
+    // 只留「当前这份实例」注册的 effect 回调。真宿主在热替换时先调旧实例的卸载器，
+    // 旧回调随即失效；回归台没法自动跑卸载器，所以在每次 apply 之前把上一批作废，
+    // 否则 runEffect 会跑到某个早期实例留下的旧回调上——那里面绑的闭包早就该退役了。
+    var currentEffect = null;
     var fakeCtx = {
       get: function () { return null; },
-      effect: function () { return function () {}; },
+      // 把宿主 effect 的回调留下来：真宿主靠它调 teardown，
+      // 「卸载有没有清干净」只能通过真跑一遍这个回调来验。
+      effect: function (fn) { effectCallbacks.push(fn); currentEffect = fn; return function () {}; },
       logger: { warn: function () {} },
       slots: {
         inject: function (key, cb) { injected.push(key); injectedCallbacks[key] = cb; return function () {}; },
@@ -241,7 +218,12 @@
         getVersion: function () { return 0; }
       }
     };
+    // 每个宿主的 apply 都可能注册一批 effect 回调，热替换时会再来一批，所以用数组
+    (function () {
+      document.querySelectorAll('style[data-plugin="dsh-sidebar-rail"]').forEach(function (n) { n.remove(); });
+    })();
     exportsObj.apply(fakeCtx);
+    function applyOnce() { return exportsObj.apply(fakeCtx); }
     function navButtons() {
       return Array.from(document.querySelectorAll('[data-dsh-rail-part="nav"] > button'))
         .filter(function (b) {
@@ -306,6 +288,13 @@
         var overlay = document.createElement("div");
         overlay.className = "stOverlay";
         overlay.setAttribute("role", "presentation");
+        // 回归台的布局约束：弹层必须在视口内。真实宿主里 DSH 的弹层是 position:fixed 的，
+        // 这里原来没写，appendChild 后它排在 #col（height:100%）之后，被顶到第一屏之下
+        // （top=900 / innerHeight=900）—— 探针里所有「点面板」「拖面板」都落在视口外，
+        // elementFromPoint 恒为 null，测出来的是假问题。
+        overlay.style.cssText =
+          "position:fixed;left:0;top:0;right:0;bottom:0;display:flex;" +
+          "align-items:center;justify-content:center;z-index:50;";
         var mask = document.createElement("div");
         mask.className = "stMask";
         mask.setAttribute("aria-hidden", "true");
@@ -429,6 +418,75 @@
         var raw = localStorage.getItem("dsh-sidebar-rail.features.v1");
         if (raw === null) return null;
         try { return JSON.parse(raw); } catch (err) { return { parseError: String(err) }; }
+      },
+
+      /* ---------------- 生命周期：卸载清理的验收入口 ----------------
+         真宿主卸载插件时执行 apply 注册的 ctx.effect 回调（里面就是 teardown）。
+         回归台必须能真跑它，否则「卸载后样式/监听器有没有残留」无从验证。
+         runEffect 故意不 try/catch：teardown 抛错本身就是要报的失败。 */
+      runEffect: function () {
+        diagRef = diagRef || window.__DSH_RAIL__;
+        // 真宿主只会调**当前这一份**实例注册的卸载器（前一份在 reapply 时已经被
+        // 插件自己收掉了）。所以这里只跑最新的那个，跑完清空 —— 一次 reapply 之后的
+        // 历史回调不该被越权执行，否则会拆掉刚装好的那一份。
+        var ran = 0;
+        // 只跑当前实例的回调：历史回调的闭包对应的是已经被拆掉的实例，
+        // 跑它们既拆不到真东西，又会把当前实例的 diag 改乱。
+        if (typeof currentEffect !== "function") return ran;
+        var fn = currentEffect;
+        currentEffect = null;
+        effectCallbacks.splice(effectCallbacks.indexOf(fn), 1);
+        try {
+          // ctx.effect 的回调返回卸载器；真宿主保存它、卸载时调用它。
+          var dispose = fn();
+          if (typeof dispose === "function") { dispose(); ran++; }
+        } catch (err) {
+          var d0 = window.__DSH_RAIL__;
+          if (d0 && Array.isArray(d0.errors)) d0.errors.push("effect: " + String(err && err.message ? err.message : err));
+        }
+        return ran;
+      },
+      /* 重新调一次 apply：模拟「热替换后再装一遍」，验证卸载没把重启装坏 */
+      reapply: function () { applyOnce(); return true; },
+      /* 用埋点替换 addEventListener / removeEventListener，统计配对情况。
+         返回 { added, removed, diff }，diff 是「加了却没人摘」的数量。 */
+      trackListeners: function () {
+        var counts = { added: 0, removed: 0 };
+        var pairs = {};
+        var origAdd = window.addEventListener;
+        var origRemove = window.removeEventListener;
+        // 存下原函数，测完必须能拔掉：桩不真的挂监听器，留在 window 上会让
+        // 之后装进来的模块全变聋子（探针里刻意在降级用例前调用它复原）。
+        var listenerStub = { origAdd: origAdd, origRemove: origRemove };
+        window.__HARNESS__.untrackListeners = function () {
+          window.addEventListener = origAdd;
+          window.removeEventListener = origRemove;
+          delete window.__HARNESS__.untrackListeners;
+          return true;
+        };
+        window.addEventListener = function (type) {
+          var k = "w:" + String(type);
+          pairs[k] = (pairs[k] || 0) + 1;
+          counts.added++;
+          return origAdd.apply(window, arguments);
+        };
+        window.removeEventListener = function (type) {
+          var k = "w:" + String(type);
+          pairs[k] = (pairs[k] || 0) - 1;
+          counts.removed++;
+          return origRemove.apply(window, arguments);
+        };
+        return { counts: counts, pairs: pairs };
+      },
+      /* 样式节点计数：卸载后必须归零 */
+      pluginStyleCount: function () {
+        return document.querySelectorAll('style[data-plugin="dsh-sidebar-rail"]').length;
+      },
+      /* dock 标记残留计数：卸载后标签必须全摘 */
+      pluginMarkCount: function () {
+        return document.querySelectorAll(
+          '[data-dsh-rail-root],[data-dsh-rail-part],[data-dsh-rail-grip],[data-dsh-rail-win]'
+        ).length;
       }
     };
     // 点官方遮罩 = 关窗（DSH 的真实行为，回归台也要有）

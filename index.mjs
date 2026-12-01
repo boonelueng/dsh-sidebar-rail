@@ -45,6 +45,36 @@ function stripUrlQuery(value) {
   }
 }
 
+/**
+ * 报告请求体上限。
+ *
+ * 诊断 JSON 正常几 KB，最大的一份（带几何 + 兼容探测 + 错误列表）也就几十 KB。
+ * 512 KB 已经是宽松到不能再宽松的上限：给一条正常路径留足余量，
+ * 同时把「挂一个大 body 把宿主内存吃掉」这条路堵死。
+ */
+const MAX_REPORT_BYTES = 512 * 1024
+
+/**
+ * 判断请求是不是来自本机。
+ *
+ * 光看 req.socket.remoteAddress 是不够的：
+ *  - 反向代理会把所有外部请求都以 127.0.0.1 的形式转进来，这时 remoteAddress 恒为本机，
+ *    只有 X-Forwarded-For 里还留着真实来源；
+ *  - IPv4-mapped IPv6（::ffff:127.0.0.1）要按 IPv4 那一套比对；
+ *  - 端口不同不代表不是本机，但 ::1 与 127.0.0.1 是两套地址族，都要放行。
+ * 所以做法是「本机 socket + 没有任何转发的真实来源」才算本机：宁可多拒，不可漏放。
+ */
+function isLoopbackRequest(req) {
+  const forwarded = req.headers && req.headers['x-forwarded-for']
+  if (typeof forwarded === 'string' && forwarded.trim().length > 0) return false
+  const real = req.headers && req.headers['x-real-ip']
+  if (typeof real === 'string' && real.trim().length > 0) return false
+  const address = req.socket && typeof req.socket.remoteAddress === 'string' ? req.socket.remoteAddress : ''
+  if (address.length === 0) return false
+  const bare = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+  return bare === '127.0.0.1' || bare === '::1' || bare === 'localhost'
+}
+
 function writeReport(payload) {
   try {
     mkdirSync(HERE, { recursive: true })
@@ -103,6 +133,15 @@ export function apply(ctx) {
           kind: 'exact',
           path: '/dsh-sidebar-rail/report',
           handler: async (req, res) => {
+            // 本机以外一律拒绝。这个路由只为「本机浏览器把诊断写回本机」存在，
+            // 没有远程调用它的正当用途；而它会把 body 落到磁盘上，是个白送的写入面。
+            // 提示词里那句「只允许本机」说的就是这里 —— 以前只是注释，现在是拦人的代码。
+            if (!isLoopbackRequest(req)) {
+              res.statusCode = 403
+              res.setHeader('content-type', 'text/plain; charset=utf-8')
+              res.end('local only')
+              return
+            }
             if (req.method === 'GET' || req.method === 'HEAD') {
               const body = readReport()
               res.statusCode = 200
@@ -117,13 +156,42 @@ export function apply(ctx) {
               res.end()
               return
             }
+            // 声明长度就已经超限的，连 body 都不必读：直接 413 收摊。
+            const declared = Number(req.headers['content-length'])
+            if (Number.isFinite(declared) && declared > MAX_REPORT_BYTES) {
+              res.statusCode = 413
+              res.setHeader('content-type', 'text/plain; charset=utf-8')
+              res.end('payload too large (limit ' + MAX_REPORT_BYTES + ' bytes)')
+              return
+            }
             const chunks = []
             let size = 0
+            let tooLarge = false
             req.on('data', (chunk) => {
+              if (tooLarge) return
               size += chunk.length
-              if (size <= 512 * 1024) chunks.push(chunk)
+              // 没有 content-length 的 chunked 请求只能边读边数：一超限就停止累积、
+              // 立刻回 413 并掐断连接，剩下的字节不再收 —— 否则「不累积」也挡不住
+              // 对方继续往 socket 里灌数据。
+              if (size > MAX_REPORT_BYTES) {
+                tooLarge = true
+                res.statusCode = 413
+                res.setHeader('content-type', 'text/plain; charset=utf-8')
+                res.end('payload too large (limit ' + MAX_REPORT_BYTES + ' bytes)')
+                req.destroy()
+                return
+              }
+              chunks.push(chunk)
+            })
+            req.on('error', () => {
+              // 连接被对方掐断：不值得写磁盘，也不该往外抛
+              if (!res.writableEnded) {
+                res.statusCode = 400
+                res.end()
+              }
             })
             req.on('end', () => {
+              if (tooLarge) return
               let payload = null
               try {
                 payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))

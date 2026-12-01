@@ -171,7 +171,8 @@ localStorage.removeItem('dsh-sidebar-rail.features.v1')
 { loaded, version, tagged, disabled,
   anchors: { root, nav, region, logo, foot, newButton },
   custom, entries, hasInput, expanded, floating, floatPos,
-  settingsSection, features, errors }
+  settingsSection, features, errors,
+  storageFaults, teardownFaults, compat: { anchorsOk, anchorFallbacks, notes, minimized } }
 ```
 
 - `tagged: true` 表示已成功接管布局
@@ -180,6 +181,9 @@ localStorage.removeItem('dsh-sidebar-rail.features.v1')
 - `floating` / `floatPos` 是当前悬浮态与落位坐标
 - `features` 是功能开关的当前状态（`{ drag }`）
 - `errors` 里是运行期异常
+- `storageFaults` 记录本机存储读写失败的键与原因；坏 JSON 会被当场清掉并按默认值恢复
+- `teardownFaults` 记录卸载时每一步的失败；任一步抛错都不会拖住后面的清理
+- `compat.anchorFallbacks` 记录每个锚点最终走的是 `slot` / `nav` / `class` 还是彻底没找到，`anchorsOk` 汇总是否可用
 
 ## 安装
 
@@ -229,8 +233,9 @@ dsh plugin --profile web add github:boonelueng/dsh-sidebar-rail
 | `probes/features-probe.cjs` | 单一功能开关（拖动）渲染、持久化、刷新恢复、开关即时生效、无红绿灯与原生关闭按钮、诊断无异常 |
 | `verify-compat.cjs` | 跨版本契约：把插件依赖的 18 条 DSH 契约（槽位锚点 / 折叠属性 / 设置面板属性 / grid-area / flex 兜底 / chunk 加载 / `__DSH_BOOT__.release`）逐条拿到多个 DSH 版本的真实产物上核对 |
 | `verify-audit.cjs` | 代码审计契约 25 条：`url` 协议白名单、条目 id 去重与数量上限、上报地址不含令牌、`pointercancel` 不提交排序、点击抑制只作用于被拖容器、`data-modal-autofocus` 归还、`will-change` 残留清理、设置页草稿不被重渲染清空 |
+| `probes/lifecycle-probe.cjs` | 稳定性与生命周期 29 项：localStorage 读取/写入/坏 JSON 全路径故障注入与回落、锚点 slot 全摘后走 class 兜底、卸载后样式/标记/监听器/定时器全清、重装后布局与开关复原 |
 
-`drag-probe.cjs`、`float-probe.cjs`、`window-probe.cjs` 与 `features-probe.cjs` 自带静态回归台（`probes/drag-harness.html` 复刻 DSH 侧边栏与设置弹窗的 DOM 骨架 + 加载真实 `client.js`；`probes/features-harness.html` 在此基础上加了 `react` 桩与 `slots.inject` 留档，好让设置页那一节真能被挂起来），**不需要 DSH 进程**，直接 `node probes/float-probe.cjs` 即可，会自己起一个 headless Chrome。
+`drag-probe.cjs`、`float-probe.cjs`、`window-probe.cjs` 与 `features-probe.cjs` 自带静态回归台（`probes/drag-harness.html` 复刻 DSH 侧边栏与设置弹窗的 DOM 骨架 + 加载真实 `client.js`；`probes/features-harness.html` 在此基础上加了 `react` 桩与 `slots.inject` 留档，好让设置页那一节真能被挂起来；`probes/lifecycle-harness.html` 再派生一份摘掉 `[data-slot]` 并换掉语义 class，模拟 DSH 升级后的结构变化），**不需要 DSH 进程**，直接 `node probes/float-probe.cjs` 即可，会自己起一个 headless Chrome。
 
 另有 `verify-drag.cjs`：在 Node `vm` 里用带布局模型的 DOM 桩加载 `client.js`，跑 28 项断言，纯逻辑层秒级回归，无需浏览器。
 
@@ -378,6 +383,13 @@ JSON.stringify(window.__DSH_RAIL__.compat)
 - 拖拽后抑制点击的监听只吞落在被拖容器内的那一次，容器外的点击立刻放行，不会影响「新会话」或发送键。
 
 开发脚手架（`DSH_SIDEBAR_RAIL_DEV=1`）会往插件目录写两个文件：`launch-url.txt`（带启动令牌）与 `last-report.json`（诊断快照）。两者都以 `0600` 落盘、卸载时删除；上报的页面地址只保留 `origin + pathname`，query 与 fragment 在浏览器端和宿主端各剥一次，令牌不会进磁盘。
+
+## 稳定性与兼容性
+
+- **本机存储失败不再是静默降级**：所有 `localStorage` 读写统一走一层薄封装，区分「没写过 / 非对象 / JSON 损坏 / 权限或配额抛错」四种情况；坏数据当场删除并写入诊断，之后按默认值继续工作，同一个启动周期里不会反复抛同一个错。`navOrder` 逐项过滤非字符串、空串、超长 id 与重复 id，并截断到 200 条；窗口位置与悬浮坐标读失败时连同坏数据一起复位，避免「关掉悬浮却还在上次位置」。
+- **DSH 升级后的结构变化**：锚点探测按 `slot → nav → class` 三级降级，命中哪一级记进 `compat.anchorFallbacks`；并列布局据此判断容器就是锚点本身还是它的父节点，不会在降级路径上把布局挂到错误的层级。全部锚点失效时退回原生侧边栏，不破坏界面。
+- **卸载彻底且互不干扰**：样式表始终由当前实例独占一份，重装配先收掉上一个实例再装新的；`teardown()` 的每一步（观察器、动画帧、Report/拖拽/悬浮/设置页定时器、模块清理、样式、根节点标记）都单独容错并汇总到 `teardownFaults`。拖拽容器与设置页遮罩的事件监听器改为具名函数并显式摘除，节点被 React 复用也不会残留「自称退回原生却还能拖」的状态。
+- **调试报告接口只对本机开放**：`dsh-sidebar-rail/report` 拒绝带 `x-forwarded-for` / `x-real-ip` 或非回环地址的请求（403），并按 `content-length` 与流式字节数两道关口卡住 512KB 上限（413），超限直接断流，避免反向代理把外部请求伪装成本机。
 
 ## 关于 AI 参与
 
